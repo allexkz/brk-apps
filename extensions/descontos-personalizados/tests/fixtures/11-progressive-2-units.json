@@ -9,13 +9,13 @@
             "id": "gid://shopify/CartLine/0",
             "quantity": 1,
             "cost": { "subtotalAmount": { "amount": "50.00" } },
-            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true } }
+            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true, "g0": false, "g1": false, "g2": false, "g3": false, "g4": false, "g5": false } }
           },
           {
             "id": "gid://shopify/CartLine/1",
             "quantity": 1,
             "cost": { "subtotalAmount": { "amount": "30.00" } },
-            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true } }
+            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true, "g0": false, "g1": false, "g2": false, "g3": false, "g4": false, "g5": false } }
           }
         ]
       },

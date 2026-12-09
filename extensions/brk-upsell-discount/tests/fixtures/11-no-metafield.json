@@ -1,0 +1,75 @@
+{
+  "payload": {
+    "export": "cart-lines-discounts-generate-run",
+    "target": "cart.lines.discounts.generate.run",
+    "input": {
+      "cart": {
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/0",
+            "quantity": 1,
+            "upsell": null,
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "id": "gid://shopify/Product/100",
+                "inCollections": [
+                  {
+                    "collectionId": "gid://shopify/Collection/500",
+                    "isMember": true
+                  }
+                ],
+                "hasTags": [
+                  {
+                    "tag": "pesca",
+                    "hasTag": false
+                  }
+                ],
+                "m0": null,
+                "m1": null,
+                "m2": null
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/1",
+            "quantity": 1,
+            "upsell": {
+              "value": "ups_a"
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "id": "gid://shopify/Product/900",
+                "inCollections": [
+                  {
+                    "collectionId": "gid://shopify/Collection/500",
+                    "isMember": false
+                  }
+                ],
+                "hasTags": [
+                  {
+                    "tag": "pesca",
+                    "hasTag": false
+                  }
+                ],
+                "m0": null,
+                "m1": null,
+                "m2": null
+              }
+            }
+          }
+        ]
+      },
+      "discount": {
+        "discountClasses": [
+          "PRODUCT"
+        ],
+        "metafield": null
+      }
+    },
+    "output": {
+      "operations": []
+    }
+  }
+}

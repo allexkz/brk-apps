@@ -27,10 +27,12 @@ export const MODES = ["legacy", "dual", "metaobjects"];
 //   "dual"  → continua v2, mas já grava as regras dos bundles por produto no
 //             metafield `brk_bundles.fn` de cada produto-gatilho;
 //   "v3"    → config da discount v3: só bundles amplos + chaves ativas; os por
-//             produto a Function lê do `fn` dos produtos do carrinho.
+//             produto a Function lê do `fn` dos produtos do carrinho;
+//   "v4"    → igual ao v3, mas com até 3 slots booleanos (`c0`..`c2`, inAnyCollection)
+//             para conjuntos de coleções, zerando `collectionIds` por linha.
 export const KEY_ENGINE = "engine";
 export const KEY_PRODUCT_FN = "fn";
-export const ENGINES = ["v2", "dual", "v3"];
+export const ENGINES = ["v2", "dual", "v3", "v4"];
 const PRODUCT_BATCH = 25; // metafieldsSet: até 25 por chamada
 
 // Vitrine v2 (shop metafield `brk_bundles.live_index`, lido pelo tema):
@@ -111,7 +113,7 @@ export async function loadShopState(admin, { withConfig = true } = {}) {
       legacy = [];
     }
   }
-  const engine = shop.engine?.value === "dual" || shop.engine?.value === "v3" ? shop.engine.value : "v2";
+  const engine = ["dual", "v3", "v4"].includes(shop.engine?.value) ? shop.engine.value : "v2";
   let vitrine = "off";
   let vitrineMo = null;
   if (shop.vix?.value) {

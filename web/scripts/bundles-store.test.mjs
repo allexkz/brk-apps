@@ -15,6 +15,7 @@ import {
   assignFnKeys,
   planProductFnWrites,
   isProductBundle,
+  bytes,
 } from "../app/bundles-store.server.js";
 
 let fails = 0;
@@ -33,8 +34,8 @@ function routeFns() {
     return m[1];
   };
   const consts = ["DISCOUNT_MAX_BYTES", "FN_LIST_MAX", "V2_MODE"].map((c) => src.match(new RegExp(`const ${c} = [^;]+;`))[0]).join("\n");
-  const fns = ["labelForItem", "buildLive", "liveItem", "excludeOf", "hasExclude", "buildDiscountConfig"].map(grab).join("\n");
-  return new Function(`${consts}\n${fns}\nreturn { buildLive, buildDiscountConfig };`)();
+  const fns = ["labelForItem", "buildLive", "liveItem", "excludeOf", "hasExclude", "topLevelListError", "buildDiscountConfig", "buildDiscountConfigV3"].map(grab).join("\n");
+  return new Function("isProductBundle", "bytes", `${consts}\n${fns}\nreturn { buildLive, buildDiscountConfig, buildDiscountConfigV3 };`)(isProductBundle, bytes);
 }
 
 // Admin falso: guarda os metaobjects em memória, pagina de 250 em 250.
@@ -171,6 +172,29 @@ if (backup && fs.existsSync(backup)) {
   const edited = legacy.map((b, i) => (i === target ? { ...b, hidePrice: !b.hidePrice } : b));
   ok(planMetaobjectWrites(edited, mo).upserts.length === 1, "editar 1 bundle = 1 gravação");
   console.log(`dados reais: ${legacy.length} bundles, maior ${maxData} B, mutations de cópia: ${admin.calls.up}`);
+}
+
+// ── v3: `a` (bundles por produto ativos) é texto, nunca lista de topo > 100 ──
+// A Shopify passa toda chave de topo do metafield como variable do input query e derruba a
+// function inteira com lista > 100 (InputListSizeLimitExceededError, visto no fishing com 131).
+{
+  const { buildDiscountConfigV3, buildDiscountConfig } = routeFns();
+  const prod = Array.from({ length: 131 }, (_, i) => ({
+    id: `bdl_${1000 + i}_x`, name: `P${i}`, enabled: true, fnKey: i + 1,
+    targets: { type: "products", productIds: [String(5000 + i)] },
+    addons: [{ productId: "900", mode: "fixed", value: 18.9, label: "🔥 OFERTA" }],
+  }));
+  const broad = { id: "bdl_1_kofdh", name: "Coleções", enabled: true,
+    targets: { type: "collections", collectionIds: ["324513038402"] },
+    addons: [{ productId: "8335318745154", mode: "fixed", value: 18.9, label: "🔥 OFERTA" }] };
+  const built = buildDiscountConfigV3([...prod, broad]);
+  ok(!built.error, "v3 com 131 bundles por produto salva sem erro");
+  const cfg = JSON.parse(built.value || "{}");
+  ok(typeof cfg.a === "string" && cfg.a.split(",").length === 131 && cfg.a.startsWith("1,2,3"), "v3: `a` vira texto com as 131 chaves");
+  ok(Object.values(cfg).every((v) => !Array.isArray(v) || v.length <= 100), "v3: nenhuma lista de topo passa de 100");
+  const labels = Array.from({ length: 101 }, (_, i) => ({ id: `bdl_${i}_l`, name: `L${i}`, enabled: true,
+    targets: { type: "collections", collectionIds: ["1"] }, addons: [{ productId: "9", mode: "fixed", value: 1, label: `label ${i}` }] }));
+  ok(/label/.test(buildDiscountConfig(labels).error || ""), "v2: mais de 100 labels recusa salvar (em vez de derrubar o checkout)");
 }
 
 console.log(fails ? `\n${fails} falha(s), ${passes} ok` : `\n${passes} teste(s) ok`);
