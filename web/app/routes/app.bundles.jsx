@@ -28,6 +28,9 @@ import {
   IndexTable,
   Tag,
   Modal,
+  DropZone,
+  DataTable,
+  InlineCode,
   useIndexResourceState,
 } from "@shopify/polaris";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -56,6 +59,17 @@ import {
   metaobjectFullType,
   KEY_LIVE_INDEX,
 } from "../bundles-store.server";
+import {
+  IMPORT_COLUMNS,
+  decodeText,
+  parseCSV,
+  readXlsx,
+  rowsToRecords,
+  buildTemplateCSV,
+  planImport,
+  buildImportedBundles,
+  importSummary,
+} from "../bundles-import";
 
 const NS = "brk_bundles"; // shop metafield (fonte da verdade: admin/webhook/discount)
 const KEY = "config";
@@ -390,6 +404,8 @@ function buildDiscountConfig(bundles) {
     b: map,
   };
   const bytes = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
+  const listError = topLevelListError(full);
+  if (listError) return { error: listError };
   if (bytes(full) <= DISCOUNT_MAX_BYTES) return { value: JSON.stringify(full), warnings };
 
   // Grande demais: tira a validação de segmentação (só items). Exclusão por
@@ -452,6 +468,20 @@ function buildProductFn(bundles) {
   return map;
 }
 
+// A Shopify passa TODA chave de topo do metafield da discount como variable do input query
+// e recusa a execução se alguma lista passar de 100 itens — aí nenhum bundle é descontado.
+// Melhor recusar o salvamento do que gravar uma config que derruba o checkout.
+function topLevelListError(cfg) {
+  for (const [k, v] of Object.entries(cfg)) {
+    if (Array.isArray(v) && v.length > FN_LIST_MAX) {
+      return k === "L"
+        ? `Mais de ${FN_LIST_MAX} textos de label diferentes nos bundles ativos — o checkout não aceitaria a config. Reutilize labels iguais entre add-ons.`
+        : `A lista "${k}" da config de desconto passou de ${FN_LIST_MAX} itens — o checkout não aceitaria a config.`;
+    }
+  }
+  return null;
+}
+
 function buildDiscountConfigV3(bundles) {
   const broad = bundles.filter((b) => !isProductBundle(b));
   const built = buildDiscountConfig(broad);
@@ -469,11 +499,19 @@ function buildDiscountConfigV3(bundles) {
   }
   if (colls.size <= FN_LIST_MAX) cfg.collectionIds = [...colls];
   if (tags.size <= FN_LIST_MAX) cfg.tags = [...tags];
-  cfg.a = bundles.filter((b) => b.enabled && isProductBundle(b) && Number.isInteger(b.fnKey)).map((b) => b.fnKey).sort((x, y) => x - y);
+  // Texto ("3,7,…"), não lista: toda chave de topo do metafield vira variable do input
+  // query, e lista > 100 derruba a function inteira (InputListSizeLimitExceededError).
+  cfg.a = bundles
+    .filter((b) => b.enabled && isProductBundle(b) && Number.isInteger(b.fnKey))
+    .map((b) => b.fnKey)
+    .sort((x, y) => x - y)
+    .join(",");
   const value = JSON.stringify(cfg);
   if (bytes(value) > DISCOUNT_MAX_BYTES) {
     return { error: "A config de desconto (v3) passou do limite de 10 KB da Shopify Function — reduza bundles amplos ativos." };
   }
+  const listError = topLevelListError(cfg);
+  if (listError) return { error: listError };
   return { value, warnings: built.warnings };
 }
 
@@ -488,7 +526,7 @@ function verifyV3Logic(bundles) {
   const c2 = JSON.parse(v2.value);
   const c3 = JSON.parse(v3.value);
   const fn = buildProductFn(bundles);
-  const active = new Set(c3.a);
+  const active = new Set(String(c3.a || "").split(",").filter(Boolean).map(Number));
   const problems = [];
   for (const [id, e2] of Object.entries(c2.b)) {
     const b = bundles.find((x) => x.id === id);
@@ -517,10 +555,100 @@ function verifyV3Logic(bundles) {
   return { ok: problems.length === 0, problems: problems.slice(0, 10), problemCount: problems.length, v2Bytes: bytes(v2.value), v3Bytes: bytes(v3.value), maxProductBytes, products: fn.size };
 }
 
+const FN_COLL_SLOTS = 3; // c0..c2 (custo 3 cada; query fecha em 29/30 com inCollections/hasTags)
+
+function buildDiscountConfigV4(bundles) {
+  const v3 = buildDiscountConfigV3(bundles);
+  if (v3.error) return v3;
+  const cfg = JSON.parse(v3.value);
+  cfg.v = 4;
+
+  // Conjuntos distintos de coleções usados por bundles amplos (alvos + exclusões).
+  // Ordenados por tamanho decrescente: os maiores ganham os 3 slots booleanos (maior economia de bytes/linha).
+  const setMap = new Map(); // canonicalKey -> number[]
+  const addSet = (ids) => {
+    const nums = [...new Set((ids || []).map(Number).filter(Number.isFinite))].sort((a, b) => a - b);
+    if (!nums.length) return null;
+    const key = nums.join(",");
+    if (!setMap.has(key)) setMap.set(key, nums);
+    return key;
+  };
+
+  for (const e of Object.values(cfg.b || {})) {
+    if (e.t?.k === "c" && e.t.ids?.length) addSet(e.t.ids);
+    if (e.x?.c?.length) addSet(e.x.c);
+  }
+
+  const ranked = [...setMap.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  const slotByKey = new Map();
+  const slots = [[], [], []];
+  const overflowColls = new Set();
+
+  ranked.forEach(([key, nums], idx) => {
+    if (idx < FN_COLL_SLOTS) {
+      slotByKey.set(key, idx);
+      slots[idx] = nums.map((id) => `gid://shopify/Collection/${id}`);
+    } else {
+      for (const id of nums) overflowColls.add(`gid://shopify/Collection/${id}`);
+    }
+  });
+
+  // Exclusões por coleção de bundles por produto (`fn`) continuam usando `collectionIds`.
+  for (const b of bundles) {
+    if (!b.enabled || !isProductBundle(b)) continue;
+    const ex = excludeOf(b.targets || {});
+    for (const id of ex.collectionIds) overflowColls.add(`gid://shopify/Collection/${id}`);
+  }
+
+  // Substitui `k: "c"` / `x.c` pelo índice do slot (`k: "cs", s` / `x.cs`) onde coube.
+  for (const e of Object.values(cfg.b || {})) {
+    if (e.t?.k === "c" && e.t.ids?.length) {
+      const key = [...new Set(e.t.ids.map(Number).filter(Number.isFinite))].sort((a, b) => a - b).join(",");
+      if (slotByKey.has(key)) e.t = { k: "cs", s: slotByKey.get(key) };
+    }
+    if (e.x?.c?.length) {
+      const key = [...new Set(e.x.c.map(Number).filter(Number.isFinite))].sort((a, b) => a - b).join(",");
+      if (slotByKey.has(key)) {
+        e.x.cs = slotByKey.get(key);
+        delete e.x.c;
+      }
+    }
+  }
+
+  // Sempre gravar as 3 chaves c0..c2 (vazias quando não usadas) para nunca enviar null à Function.
+  cfg.c0 = slots[0];
+  cfg.c1 = slots[1];
+  cfg.c2 = slots[2];
+  cfg.collectionIds = overflowColls.size <= FN_LIST_MAX ? [...overflowColls] : [];
+
+  const warnings = [...(v3.warnings || [])];
+  const overflowSets = Math.max(0, ranked.length - FN_COLL_SLOTS);
+  if (overflowSets > 0) {
+    warnings.push(`${overflowSets} conjunto(s) de coleções excedeu os ${FN_COLL_SLOTS} slots e ficou em collectionIds (${cfg.collectionIds.length} coleção(ões)).`);
+  }
+
+  const value = JSON.stringify(cfg);
+  if (bytes(value) > DISCOUNT_MAX_BYTES) {
+    return { error: "A config de desconto (v4) passou do limite de 10 KB da Shopify Function — reduza bundles amplos ativos." };
+  }
+  const listError = topLevelListError(cfg);
+  if (listError) return { error: listError };
+  return {
+    value,
+    warnings,
+    slotsUsed: Math.min(ranked.length, FN_COLL_SLOTS),
+    overflowSets,
+    overflowCollections: cfg.collectionIds.length,
+  };
+}
+
 // Espelha a config no metafield da discount e cria/atualiza a automatic discount.
-// `engine` "v3" grava a config v3; "v2"/"dual" a v2 de sempre.
+// `engine` "v4" grava v4 (slots); "v3" grava v3; "v2"/"dual" a v2 de sempre.
 async function syncDiscount(admin, bundles, engine = "v2") {
-  const built = engine === "v3" ? buildDiscountConfigV3(bundles) : buildDiscountConfig(bundles);
+  const built =
+    engine === "v4" ? buildDiscountConfigV4(bundles)
+      : engine === "v3" ? buildDiscountConfigV3(bundles)
+        : buildDiscountConfig(bundles);
   if (built.error) return { error: built.error };
   const discountMetafieldValue = built.value;
   const configWarning = built.warnings.length ? built.warnings.join(" ") : null;
@@ -648,6 +776,61 @@ async function resolveBundleProducts(admin, b) {
   return { set, truncated, unresolved: false };
 }
 
+// ── Importação por planilha (ver app/bundles-import.js) ─────────────────────
+
+// SKUs → Map(SKU maiúsculo -> { product, variant } | { ambiguous }). A busca da
+// Shopify por sku:'X' é exata; ainda assim só aceita SKU idêntico (sem caixa).
+async function resolveSkus(admin, skus) {
+  const out = new Map();
+  const quote = (s) => `'${String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+  for (const part of chunk(skus, 50)) {
+    const res = await admin.graphql(
+      `query ($q: String!) {
+        productVariants(first: 250, query: $q) {
+          nodes { id sku title price availableForSale image { url } product { id title featuredImage { url } } }
+        }
+      }`,
+      { variables: { q: part.map((s) => `sku:${quote(s)}`).join(" OR ") } }
+    );
+    const data = await res.json();
+    const wanted = new Set(part.map((s) => String(s).toUpperCase()));
+    for (const v of data.data?.productVariants?.nodes || []) {
+      const key = String(v.sku || "").trim().toUpperCase();
+      if (!wanted.has(key)) continue;
+      if (out.has(key)) { out.set(key, { ambiguous: true }); continue; }
+      const p = v.product;
+      out.set(key, {
+        product: { id: numericId(p.id), title: p.title, image: p.featuredImage?.url || null },
+        variant: {
+          variantId: numericId(v.id),
+          title: v.title === "Default Title" ? p.title : v.title,
+          priceCents: Math.round(Number(v.price || 0) * 100),
+          available: !!v.availableForSale,
+          image: v.image?.url || p.featuredImage?.url || null,
+        },
+      });
+    }
+  }
+  return out;
+}
+
+// Handles → Map(handle -> { id, title, image }).
+async function resolveCollections(admin, handles) {
+  const out = new Map();
+  for (const part of chunk(handles, 25)) {
+    const decl = part.map((_, k) => `$h${k}: String!`).join(", ");
+    const body = part.map((_, k) => `c${k}: collectionByIdentifier(identifier: { handle: $h${k} }) { id title image { url } }`).join("\n");
+    const vars = Object.fromEntries(part.map((h, k) => [`h${k}`, h]));
+    const res = await admin.graphql(`query (${decl}) { ${body} }`, { variables: vars });
+    const data = await res.json();
+    part.forEach((h, k) => {
+      const c = data.data?.[`c${k}`];
+      if (c) out.set(h, { id: numericId(c.id), title: c.title, image: c.image?.url || null });
+    });
+  }
+  return out;
+}
+
 // Converte YYYY-MM-DD nos limites ISO usados no D1.
 function rangeToIso(start, end) {
   return {
@@ -665,7 +848,7 @@ function rangeToIso(start, end) {
 // `live` e a discount saem das mesmas funções em todos os modos.
 async function persist(admin, st, bundles) {
   const warnings = [];
-  const fnOn = st.engine === "dual" || st.engine === "v3";
+  const fnOn = st.engine === "dual" || st.engine === "v3" || st.engine === "v4";
   if (fnOn) assignFnKeys(bundles);
   for (const b of bundles) {
     const changed = !st.prev || !st.prev.some((p) => p.id === b.id && JSON.stringify(p.targets) === JSON.stringify(b.targets));
@@ -734,13 +917,24 @@ function verifyMigration(legacy, moBundles) {
 }
 
 // Recria só os dados derivados (`live` + discount) a partir do config atual,
-// sem tocar no config.
-async function regenerateDerived(admin, shopId, bundles, engine = "v2") {
-  const errs = await setShopMetafields(admin, [liveMetafield(shopId, bundles)]);
-  if (errs.length) return { error: errs.map((e) => e.message).join(", ") };
-  const sync = await syncDiscount(admin, bundles, engine);
-  if (sync.error) return { error: sync.error };
-  return { warning: sync.warning || null };
+// sem tocar no config. Mesma regra do `persist`: com a vitrine nova ligada o tema não lê
+// o `live`, então, se ele passou do limite, fica sem atualizar (só aviso). A discount é
+// sempre regravada, mesmo se o `live` falhar: são independentes, e é ela que o checkout lê.
+async function regenerateDerived(admin, st, bundles) {
+  const warnings = [];
+  let liveError = null;
+  const live = liveMetafield(st.shopId, bundles);
+  if (st.vitrine === "on" && bytes(live.value) > LEGACY_MAX_BYTES) {
+    warnings.push("O `live` antigo passou de 120 KB e não foi atualizado: a vitrine já usa o formato novo; voltar ao antigo não teria as últimas mudanças.");
+  } else {
+    const errs = await setShopMetafields(admin, [live]);
+    if (errs.length) liveError = `Dados da loja (live): ${errs.map((e) => e.message).join(", ")}`;
+  }
+  const sync = await syncDiscount(admin, bundles, st.engine);
+  if (sync.error) return { error: [sync.error, liveError].filter(Boolean).join(" · ") };
+  if (sync.warning) warnings.push(sync.warning);
+  if (liveError) return { error: `${liveError} (o desconto do checkout foi regravado normalmente)` };
+  return { warning: warnings.join(" ") || null };
 }
 
 // Verificação da vitrine v2: cada registro com o `storefront` igual ao que o `live`
@@ -774,14 +968,19 @@ async function verifyVitrine(admin, st, bundles) {
   };
 }
 
-// Tamanhos da config do checkout (v2 atual e como ficaria no v3) p/ o painel.
+// Tamanhos da config do checkout (v2, v3 e v4 com slots) p/ o painel.
 function engineInfo(mode, bundles) {
   const v2 = buildDiscountConfig(bundles);
   const v3 = buildDiscountConfigV3(bundles);
+  const v4 = buildDiscountConfigV4(bundles);
   return {
     mode,
     v2Bytes: v2.value ? bytes(v2.value) : null,
     v3Bytes: v3.value ? bytes(v3.value) : null,
+    v4Bytes: v4.value ? bytes(v4.value) : null,
+    v4SlotsUsed: v4.slotsUsed ?? 0,
+    v4OverflowSets: v4.overflowSets ?? 0,
+    v4OverflowCollections: v4.overflowCollections ?? 0,
     maxBytes: DISCOUNT_MAX_BYTES,
     productBundles: bundles.filter((b) => b.enabled && isProductBundle(b)).length,
     broadBundles: bundles.filter((b) => b.enabled && !isProductBundle(b)).length,
@@ -800,17 +999,17 @@ export const loader = async ({ request, context }) => {
   // formato final — armazenamento novo + checkout v3 + vitrine nova — sem as etapas dos
   // painéis, mesmo que alguma etapa já tenha sido clicada pela metade. Lojas com
   // bundles não entram aqui (seguem as etapas, com verificação).
-  const isFinal = st.mode === "metaobjects" && st.engine === "v3" && st.vitrine === "on";
+  const isFinal = st.mode === "metaobjects" && (st.engine === "v3" || st.engine === "v4") && st.vitrine === "on";
   if (!isFinal && st.legacy.length === 0) {
     const mo = await metaobjectFullType(admin);
     if (mo && (await listMetaobjectBundles(admin)).bundles.length === 0) {
-      const errs = [...(await setMode(admin, st.shopId, "metaobjects")), ...(await setEngine(admin, st.shopId, "v3"))];
+      const errs = [...(await setMode(admin, st.shopId, "metaobjects")), ...(await setEngine(admin, st.shopId, "v4"))];
       if (!errs.length) {
         await setShopMetafields(admin, [
           { ownerId: st.shopId, namespace: NS, key: KEY_LIVE_INDEX, type: "json", value: JSON.stringify(buildLiveIndex([], mo, true)) },
           liveMetafield(st.shopId, []),
         ]);
-        await syncDiscount(admin, [], "v3");
+        await syncDiscount(admin, [], "v4");
         st = await loadBundles(admin);
       }
     }
@@ -819,7 +1018,7 @@ export const loader = async ({ request, context }) => {
   // Primeira abertura após a migração: gera `live` + discount a partir do config.
   let liveWarning = null;
   if (!hasLive) {
-    const r = await regenerateDerived(admin, shopId, bundles, st.engine);
+    const r = await regenerateDerived(admin, st, bundles);
     liveWarning = r.error || r.warning || null;
   }
 
@@ -864,6 +1063,7 @@ export const loader = async ({ request, context }) => {
 export function shouldRevalidate({ formData, defaultShouldRevalidate }) {
   const intent = formData?.get("intent");
   if (["cleanupLegacy", "migrateBundles", "verifyBundles", "syncProductFn", "scanProductFn", "verifyV3", "verifyVitrine"].includes(intent)) return false;
+  if (intent === "importBundles" && formData.get("apply") !== "1") return false; // prévia não muda nada
   return defaultShouldRevalidate;
 }
 
@@ -1010,15 +1210,27 @@ export const action = async ({ request, context }) => {
       return json({ action: "scanProductFn", scanned: page.scanned, orphans: orphans.length, cursor: page.next, done: !page.next, errors });
     }
     if (intent === "verifyV3" || intent === "setEngine") {
+      const engine = intent === "setEngine" ? formData.get("engine") : null;
+      // Troca direta v3 <-> v4: os produtos (`fn`) não mudam, só a config dos amplos na discount.
+      // Não precisa montar v2 (que estoura 10 KB em lojas com 100+ bundles por produto como Fishing).
+      if (intent === "setEngine" && (st.engine === "v3" || st.engine === "v4") && (engine === "v3" || engine === "v4")) {
+        const errs = await setEngine(admin, shopId, engine);
+        if (errs.length) return json({ success: false, error: errs.join(", ") });
+        const sync = await syncDiscount(admin, bundles, engine);
+        if (sync.error) {
+          await setEngine(admin, shopId, st.engine);
+          return json({ success: false, error: `Desconto não atualizado, motor mantido: ${sync.error}` });
+        }
+        return json({ success: true, action: "setEngine", engine, warning: sync.warning || null });
+      }
       const logic = verifyV3Logic(bundles);
       const expected = buildProductFn(bundles);
       const stored = await readProductFn(admin, [...expected.keys()]);
       const wrong = [...expected.entries()].filter(([pid, m]) => JSON.stringify(stored.get(pid)) !== JSON.stringify(m)).length;
       const report = { ...logic, storedOk: wrong === 0, wrongProducts: wrong, ok: logic.ok && wrong === 0 && st.engine !== "v2" };
       if (intent === "verifyV3") return json({ action: "verifyV3", ...report });
-      const engine = formData.get("engine");
-      if (!["v2", "dual", "v3"].includes(engine)) return json({ success: false, error: "Motor inválido." });
-      if (engine === "v3" && !report.ok) return json({ action: "verifyV3", ...report });
+      if (!["v2", "dual", "v3", "v4"].includes(engine)) return json({ success: false, error: "Motor inválido." });
+      if ((engine === "v3" || engine === "v4") && !report.ok) return json({ action: "verifyV3", ...report });
       const errs = await setEngine(admin, shopId, engine);
       if (errs.length) return json({ success: false, error: errs.join(", ") });
       const sync = await syncDiscount(admin, bundles, engine);
@@ -1064,9 +1276,47 @@ export const action = async ({ request, context }) => {
     }
 
     if (intent === "regenerate") {
-      const r = await regenerateDerived(admin, shopId, bundles, st.engine);
+      const r = await regenerateDerived(admin, st, bundles);
       if (r.error) return json({ success: false, error: r.error });
       return json({ success: true, action: "regenerate", warning: r.warning });
+    }
+
+    // Importação por planilha. O cliente lê o arquivo e manda as linhas; aqui os SKUs e
+    // handles são buscados na loja e os bundles montados e validados. apply=0 = prévia;
+    // apply=1 grava (só sem nenhum erro), com backup dos bundles que serão atualizados.
+    if (intent === "importBundles") {
+      const apply = formData.get("apply") === "1";
+      const records = JSON.parse(formData.get("records") || "[]");
+      const plan = planImport(records, bundles);
+      const lookups = {
+        skus: plan.errors.length ? new Map() : await resolveSkus(admin, plan.skus),
+        collections: plan.errors.length ? new Map() : await resolveCollections(admin, plan.handles),
+      };
+      const built = plan.errors.length
+        ? { bundles: [], errors: plan.errors, warnings: plan.warnings }
+        : buildImportedBundles(plan, bundles, lookups, { blank: blankBundle, validate: validateBundle });
+      const result = {
+        action: "importBundles",
+        preview: built.bundles.map(importSummary),
+        errors: built.errors,
+        warnings: built.warnings,
+        applied: false,
+      };
+      if (!apply || built.errors.length || !built.bundles.length) return json(result);
+
+      const updated = new Map(built.bundles.filter((r) => !r.isNew).map((r) => [r.bundle.id, r.bundle]));
+      let backupSkipped = false;
+      if (updated.size) {
+        const backup = await backupBundles(admin, shopId, bundles.filter((b) => updated.has(b.id)), "importBundles");
+        if (backup.errors.length) return json({ ...result, errors: [{ row: null, message: `Backup falhou, nada foi alterado: ${backup.errors.join(", ")}` }] });
+        backupSkipped = backup.skipped;
+      }
+      const next = bundles.map((b) => updated.get(b.id) || b);
+      for (const r of built.bundles) if (r.isNew) next.push(r.bundle);
+      const r = await persist(admin, st, next);
+      if (r.error) return json({ ...result, errors: [{ row: null, message: r.error }] });
+      const warning = [backupSkipped ? "Atualizações grandes demais para o backup automático." : null, r.warning].filter(Boolean).join(" ") || null;
+      return json({ ...result, applied: true, created: built.bundles.length - updated.size, updatedCount: updated.size, warning });
     }
 
     if (intent === "save") {
@@ -1417,7 +1667,7 @@ function verifyText(r) {
 
 // Painel do armazenamento dos bundles: tamanho (limite de 128 KB) e a migração
 // p/ metaobjects em etapas (copiar → verificar → gravação dupla → novo), com volta.
-function StoragePanel({ storage, migration, onCopy, verify, onVerify, onMode, busy, result }) {
+function StoragePanel({ storage, vitrineOn, migration, onCopy, verify, onVerify, onMode, busy, result }) {
   const pct = Math.round((Math.max(storage.configBytes, storage.liveBytes) / storage.maxBytes) * 100);
   const sizes = `Tamanho: config ${kb(storage.configBytes)} · dados da loja (live) ${kb(storage.liveBytes)} — limite ${kb(storage.maxBytes)} cada (${pct}% do limite).`;
   const v = verify.data?.action === "verifyBundles" ? verify.data : result?.action === "verifyBundles" ? result : null;
@@ -1430,7 +1680,7 @@ function StoragePanel({ storage, migration, onCopy, verify, onVerify, onMode, bu
     return (
       <BlockStack gap="200">
         {modeDone && <Banner tone="success" title="Armazenamento novo ativado: 1 registro por bundle." />}
-        {storage.liveBytes / storage.maxBytes >= 0.8 && (
+        {!vitrineOn && storage.liveBytes / storage.maxBytes >= 0.8 && (
           <Banner tone="warning" title="Dados da loja (live) perto do limite">
             <p>{sizes} O live só inclui bundles ativos; desative os que não usa mais.</p>
           </Banner>
@@ -1508,17 +1758,29 @@ function EnginePanel({ engine, fnSync, onSync, verify, onVerify, onPrepare, onEn
       ? `Procurando regras antigas na loja… ${fnSync.scanned} produto(s) verificados, ${fnSync.orphans} limpas${fnSync.running ? "" : " (parado)"}`
       : `Produtos sincronizados: ${fnSync.total} com regra; ${fnSync.orphans} regra(s) antiga(s) limpa(s) em ${fnSync.scanned} produto(s).`);
 
-  if (engine.mode === "v3") {
+  if (engine.mode === "v3" || engine.mode === "v4") {
+    const isV4 = engine.mode === "v4";
     return (
       <BlockStack gap="200">
-        {done && <Banner tone="success" title="Motor novo do checkout ativado." />}
+        {done && <Banner tone="success" title={isV4 ? "Motor v4 (slots de coleção) ativado." : "Motor novo do checkout ativado."} />}
         <InlineStack gap="200" blockAlign="center">
           <Text as="span" tone="subdued" variant="bodySm">
-            Checkout: motor novo — {kb(engine.v3Bytes || 0)} de {kb(engine.maxBytes)} ({engine.broadBundles} bundle(s) amplo(s) na config; {engine.productBundles} por produto ficam nos próprios produtos).
+            Checkout: {isV4 ? `motor v4 (${engine.v4SlotsUsed || 0}/3 slots)` : "motor v3"} — {kb((isV4 ? engine.v4Bytes : engine.v3Bytes) || 0)} de {kb(engine.maxBytes)} ({engine.broadBundles} bundle(s) amplo(s) na config; {engine.productBundles} por produto ficam nos próprios produtos).
           </Text>
           <Button variant="plain" onClick={onSync} loading={!!fnSync?.running}>Sincronizar produtos</Button>
+          {!isV4 && (
+            <Button variant="plain" onClick={() => onEngine("v4")} loading={busy}>Ativar v4 (slots)</Button>
+          )}
+          {isV4 && (
+            <Button variant="plain" tone="critical" onClick={() => { if (window.confirm("Voltar ao motor v3 (collectionIds)?")) onEngine("v3"); }}>Voltar para v3</Button>
+          )}
           <Button variant="plain" tone="critical" onClick={() => { if (window.confirm("Voltar ao motor antigo do checkout? Todas as regras voltam para a config do desconto.")) onEngine("dual"); }}>Voltar ao motor antigo</Button>
         </InlineStack>
+        {isV4 && engine.v4OverflowSets > 0 && (
+          <Text as="p" variant="bodySm" tone="caution">
+            Atenção: {engine.v4OverflowSets} conjunto(s) de coleções excedeu os 3 slots e está em collectionIds ({engine.v4OverflowCollections} coleção(ões)).
+          </Text>
+        )}
         {syncText && <Text as="p" variant="bodySm">{syncText}</Text>}
         {fnSync?.errors.length > 0 && <Text as="p" variant="bodySm" tone="critical">{fnSync.errors.slice(0, 5).join(" · ")}</Text>}
       </BlockStack>
@@ -1903,6 +2165,42 @@ export default function Bundles() {
     exportBundlesCSV(bundles.filter((b) => set.has(b.id)), stats, "brk-bundles-selecionados.csv");
   }, [selectedResources, bundles, stats]);
 
+  // ── Importar planilha (lê o arquivo aqui; o servidor busca SKUs e monta a prévia) ──
+  const importFetcher = useFetcher();
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFile, setImportFile] = useState(null); // { name, records, unknown } | { name, error }
+  const [importHelp, setImportHelp] = useState(false);
+  const importData = importFetcher.data?.action === "importBundles" ? importFetcher.data : null;
+  const importBusy = importFetcher.state !== "idle";
+  const openImport = useCallback(() => { setImportFile(null); setImportOpen(true); }, []);
+  const sendImport = useCallback((records, apply) => {
+    importFetcher.submit({ intent: "importBundles", apply: apply ? "1" : "0", records: JSON.stringify(records) }, { method: "post" });
+  }, [importFetcher]);
+  const handleImportDrop = useCallback(async (_all, accepted) => {
+    const file = accepted[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const rows = /\.xlsx$/i.test(file.name) ? await readXlsx(buf) : parseCSV(decodeText(buf));
+      const { header, records, unknown } = rowsToRecords(rows);
+      if (!header.includes("nome")) throw new Error('A 1ª linha precisa ser o cabeçalho do modelo (coluna "nome" não encontrada).');
+      if (!records.length) throw new Error("Nenhuma linha preenchida abaixo do cabeçalho.");
+      setImportFile({ name: file.name, records, unknown });
+      sendImport(records, false);
+    } catch (e) {
+      setImportFile({ name: file.name, error: e?.message || String(e) });
+    }
+  }, [sendImport]);
+  const downloadTemplate = useCallback(() => {
+    const url = URL.createObjectURL(new Blob([buildTemplateCSV()], { type: "text/csv;charset=utf-8;" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "modelo-importacao-bundles.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+  const importReady = !!importFile?.records && !!importData && !importData.applied && !importData.errors.length && importData.preview.length > 0;
+
   // ── Opções em massa (ação "Editar opções" dos selecionados) ──
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkChoice, setBulkChoice] = useState({}); // key -> "keep" | "on" | "off"
@@ -2236,6 +2534,7 @@ export default function Bundles() {
       subtitle="Add-ons (upsell / cross-sell / brinde) na página de produto — nativo, sem app externo."
       primaryAction={{ content: "Novo bundle", onAction: startNew }}
       secondaryActions={[
+        { content: "Importar planilha", onAction: openImport },
         { content: "Exportar CSV", onAction: handleExport, disabled: bundles.length === 0 },
         {
           content: conflictFetcher.state !== "idle" ? "Verificando…" : "Verificar conflitos por produto",
@@ -2258,6 +2557,7 @@ export default function Bundles() {
       <BlockStack gap="400">
         <StoragePanel
           storage={storage}
+          vitrineOn={vitrine.mode === "on"}
           migration={migration}
           onCopy={startMigration}
           verify={verifyFetcher}
@@ -2492,6 +2792,108 @@ export default function Bundles() {
           </Card>
         )}
       </BlockStack>
+
+      {importOpen && (
+        <Modal
+          open
+          large
+          onClose={() => setImportOpen(false)}
+          title="Importar bundles por planilha"
+          primaryAction={
+            importData?.applied
+              ? { content: "Fechar", onAction: () => setImportOpen(false) }
+              : {
+                  content: importReady ? `Importar ${importData.preview.length} bundle(s)` : "Importar",
+                  onAction: () => sendImport(importFile.records, true),
+                  disabled: !importReady,
+                  loading: importBusy && importFetcher.formData?.get("apply") === "1",
+                }
+          }
+          secondaryActions={importData?.applied ? [] : [{ content: "Cancelar", onAction: () => setImportOpen(false) }]}
+        >
+          <Modal.Section>
+            <BlockStack gap="400">
+              <Text as="p">
+                Uma linha por bundle (ou várias linhas com o mesmo nome para add-ons com descontos diferentes). Add-ons e produtos
+                vão por SKU de variante, separados por vírgula: SKUs do mesmo produto viram um add-on com só essas variantes.
+                Linha com <InlineCode>id</InlineCode> de um bundle existente atualiza esse bundle (célula vazia mantém o valor atual).
+              </Text>
+              <InlineStack gap="200">
+                <Button onClick={downloadTemplate}>Baixar modelo (.csv)</Button>
+                <Button variant="plain" onClick={() => setImportHelp((v) => !v)}>
+                  {importHelp ? "Esconder colunas" : "Ver colunas"}
+                </Button>
+              </InlineStack>
+              {importHelp && (
+                <Box padding="300" background="bg-surface-secondary" borderRadius="200">
+                  <BlockStack gap="100">
+                    {IMPORT_COLUMNS.map((c) => (
+                      <Text as="p" variant="bodySm" key={c.key}>
+                        <InlineCode>{c.key}</InlineCode> — {c.help}
+                      </Text>
+                    ))}
+                  </BlockStack>
+                </Box>
+              )}
+              {!importData?.applied && (
+                <DropZone accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" allowMultiple={false} onDrop={handleImportDrop} disabled={importBusy}>
+                  <DropZone.FileUpload actionTitle="Escolher arquivo" actionHint=".xlsx ou .csv (separado por ; ou ,)" />
+                </DropZone>
+              )}
+              {importFile && (
+                <Text as="p" variant="bodySm" tone="subdued">
+                  {importFile.name}{importFile.records ? ` — ${importFile.records.length} linha(s)` : ""}
+                  {importFile.unknown?.length ? ` · colunas ignoradas: ${importFile.unknown.join(", ")}` : ""}
+                </Text>
+              )}
+              {importFile?.error && <Banner tone="critical" title="Não consegui ler o arquivo"><p>{importFile.error}</p></Banner>}
+              {importBusy && (
+                <Banner tone="info">
+                  <p>{importFetcher.formData?.get("apply") === "1" ? "Gravando os bundles…" : "Conferindo SKUs e collections na loja…"}</p>
+                </Banner>
+              )}
+              {!importBusy && importData && importFile?.records && (
+                <>
+                  {importData.applied ? (
+                    <Banner tone="success" title={`Importação concluída: ${importData.created} criado(s), ${importData.updatedCount} atualizado(s)`}>
+                      {importData.warning && <p>{importData.warning}</p>}
+                    </Banner>
+                  ) : importData.errors.length > 0 ? (
+                    <Banner tone="critical" title={`${importData.errors.length} problema(s): corrija a planilha e envie de novo. Nada foi gravado.`}>
+                      <BlockStack gap="100">
+                        {importData.errors.slice(0, 50).map((e, i) => (
+                          <Text as="p" key={i}>{e.row ? `Linha ${e.row}: ` : ""}{e.message}</Text>
+                        ))}
+                        {importData.errors.length > 50 && <Text as="p">… e mais {importData.errors.length - 50}.</Text>}
+                      </BlockStack>
+                    </Banner>
+                  ) : null}
+                  {importData.warnings.length > 0 && !importData.applied && (
+                    <Banner tone="warning">
+                      <BlockStack gap="100">
+                        {importData.warnings.map((w, i) => <Text as="p" key={i}>{w}</Text>)}
+                      </BlockStack>
+                    </Banner>
+                  )}
+                  {importData.preview.length > 0 && (
+                    <DataTable
+                      columnContentTypes={["text", "text", "text", "text", "text"]}
+                      headings={["Linha(s)", "Bundle", "Ação", "Segmentação", "Add-ons"]}
+                      rows={importData.preview.map((p) => [
+                        p.rows.join(", "),
+                        `${p.name}${p.enabled ? "" : " (inativo)"}`,
+                        p.isNew ? "Criar" : "Atualizar",
+                        p.target,
+                        p.addons,
+                      ])}
+                    />
+                  )}
+                </>
+              )}
+            </BlockStack>
+          </Modal.Section>
+        </Modal>
+      )}
 
       {bulkOpen && (
         <Modal

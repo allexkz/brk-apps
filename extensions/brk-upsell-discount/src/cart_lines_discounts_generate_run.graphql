@@ -1,0 +1,51 @@
+query Input(
+  $collectionIds: [ID!]! = []
+  $tags: [String!]! = []
+  $mf0ns: String! = "brk-upsell"
+  $mf0k: String! = "none"
+  $mf1ns: String! = "brk-upsell"
+  $mf1k: String! = "none"
+  $mf2ns: String! = "brk-upsell"
+  $mf2k: String! = "none"
+) {
+  discount {
+    discountClasses
+    metafield(namespace: "brk-upsell", key: "config") {
+      jsonValue
+    }
+  }
+  cart {
+    lines {
+      id
+      quantity
+      upsell: attribute(key: "_brk_upsell") {
+        value
+      }
+      merchandise {
+        __typename
+        ... on ProductVariant {
+          product {
+            id
+            inCollections(ids: $collectionIds) {
+              collectionId
+              isMember
+            }
+            hasTags(tags: $tags) {
+              tag
+              hasTag
+            }
+            m0: metafield(namespace: $mf0ns, key: $mf0k) {
+              jsonValue
+            }
+            m1: metafield(namespace: $mf1ns, key: $mf1k) {
+              jsonValue
+            }
+            m2: metafield(namespace: $mf2ns, key: $mf2k) {
+              jsonValue
+            }
+          }
+        }
+      }
+    }
+  }
+}
