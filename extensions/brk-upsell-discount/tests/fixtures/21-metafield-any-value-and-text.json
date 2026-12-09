@@ -1,0 +1,195 @@
+{
+  "payload": {
+    "export": "cart-lines-discounts-generate-run",
+    "target": "cart.lines.discounts.generate.run",
+    "input": {
+      "cart": {
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/0",
+            "quantity": 1,
+            "upsell": null,
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "id": "gid://shopify/Product/100",
+                "inCollections": [
+                  {
+                    "collectionId": "gid://shopify/Collection/500",
+                    "isMember": false
+                  }
+                ],
+                "hasTags": [
+                  {
+                    "tag": "pesca",
+                    "hasTag": false
+                  }
+                ],
+                "m0": null,
+                "m1": {
+                  "jsonValue": "Azul"
+                },
+                "m2": null
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/1",
+            "quantity": 1,
+            "upsell": {
+              "value": "ups_a"
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "id": "gid://shopify/Product/900",
+                "inCollections": [
+                  {
+                    "collectionId": "gid://shopify/Collection/500",
+                    "isMember": false
+                  }
+                ],
+                "hasTags": [
+                  {
+                    "tag": "pesca",
+                    "hasTag": false
+                  }
+                ],
+                "m0": null,
+                "m1": null,
+                "m2": null
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/2",
+            "quantity": 1,
+            "upsell": {
+              "value": "ups_b"
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "id": "gid://shopify/Product/901",
+                "inCollections": [
+                  {
+                    "collectionId": "gid://shopify/Collection/500",
+                    "isMember": false
+                  }
+                ],
+                "hasTags": [
+                  {
+                    "tag": "pesca",
+                    "hasTag": false
+                  }
+                ],
+                "m0": null,
+                "m1": null,
+                "m2": null
+              }
+            }
+          }
+        ]
+      },
+      "discount": {
+        "discountClasses": [
+          "PRODUCT"
+        ],
+        "metafield": {
+          "jsonValue": {
+            "v": 1,
+            "collectionIds": [
+              "gid://shopify/Collection/500"
+            ],
+            "tags": [
+              "pesca"
+            ],
+            "mf0ns": "custom",
+            "mf0k": "linha",
+            "mf1ns": "custom",
+            "mf1k": "cor",
+            "mf2ns": "brk-upsell",
+            "mf2k": "none",
+            "c": {
+              "ups_a": {
+                "m": "p",
+                "v": 15,
+                "q": 1,
+                "l": "Upsell 15%",
+                "p": [
+                  900,
+                  901
+                ],
+                "cm": [
+                  [
+                    1,
+                    ""
+                  ]
+                ]
+              },
+              "ups_b": {
+                "m": "p",
+                "v": 15,
+                "q": 1,
+                "l": "Upsell 15%",
+                "p": [
+                  900,
+                  901
+                ],
+                "cm": [
+                  [
+                    1,
+                    "azul"
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "productDiscountsAdd": {
+            "selectionStrategy": "ALL",
+            "candidates": [
+              {
+                "message": "Upsell 15%",
+                "targets": [
+                  {
+                    "cartLine": {
+                      "id": "gid://shopify/CartLine/1",
+                      "quantity": 1
+                    }
+                  }
+                ],
+                "value": {
+                  "percentage": {
+                    "value": 15
+                  }
+                }
+              },
+              {
+                "message": "Upsell 15%",
+                "targets": [
+                  {
+                    "cartLine": {
+                      "id": "gid://shopify/CartLine/2",
+                      "quantity": 1
+                    }
+                  }
+                ],
+                "value": {
+                  "percentage": {
+                    "value": 15
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

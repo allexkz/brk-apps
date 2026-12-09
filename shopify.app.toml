@@ -95,6 +95,41 @@ type = "json"
 name = "Vitrine"
 type = "json"
 
+# BRK Upsell: 1 registro por campanha (fonte da verdade do admin). O tema não lê
+# isto: lê o shop metafield brk_upsell.live (só as campanhas ativas, gerado pela rota
+# app.upsell.$id.jsx); o checkout lê o metafield da discount "BRK Upsell".
+[metaobjects.app.brk_upsell]
+name = "Campanha de Upsell (BRK)"
+display_name_field = "name"
+access.admin = "merchant_read"
+access.storefront = "none"
+
+[metaobjects.app.brk_upsell.fields.campaign_id]
+name = "ID da campanha"
+type = "single_line_text_field"
+required = true
+
+[metaobjects.app.brk_upsell.fields.name]
+name = "Nome"
+type = "single_line_text_field"
+
+[metaobjects.app.brk_upsell.fields.status]
+name = "Status"
+type = "single_line_text_field"
+
+[metaobjects.app.brk_upsell.fields.priority]
+name = "Prioridade"
+type = "number_integer"
+
+[metaobjects.app.brk_upsell.fields.data]
+name = "Configuração"
+type = "json"
+
+[network_access]
+# Exigido pela Shopify desde 08/12/2026 (extensão de tema). A extensão só chama o domínio da própria loja
+# (/cart.js, /cart/add, Storefront API) e os arquivos da pasta assets, servidos pela Shopify: lista vazia.
+allowed_sources = []
+
 [auth]
 redirect_urls = [
   "https://brk-apps-fishing.allexadriel.workers.dev/auth/callback"

@@ -39,7 +39,10 @@ import {
  * Formato v3 (bundles por produto específico moram no próprio produto-gatilho, p/
  * a config da discount não crescer com eles):
  *   discount: { "v": 3, "L", "collectionIds", "tags", "b": { só bundles amplos, como no v2 },
- *               "a": [3, 7, …] }   // chaves (k) dos bundles por produto ATIVOS
+ *               "a": "3,7,…" }     // chaves (k) dos bundles por produto ATIVOS
+ *   `a` é texto, não lista: toda chave de topo do metafield vira variable do input query e
+ *   a Shopify recusa a execução inteira com lista > 100 (InputListSizeLimitExceededError).
+ *   O formato antigo (lista [3, 7]) continua aceito.
  *   produto (metafield brk_bundles.fn): { "<bundleId>": { "k": 3,
  *     "i": { "<addonProductId>": { "m", "v", "l": "<label>", "q", "a"? } }, "u"?: 1,
  *     "x"?: { "p", "c", "g" },          // exclusões (como no v2)
@@ -102,8 +105,8 @@ export function cartLinesDiscountsGenerateRun(input) {
     if (lb && lt) (bundleTriggers[lb] = bundleTriggers[lb] || new Set()).add(String(lt));
   }
 
-  // v3: bundles por produto vindos do `fn` dos produtos do carrinho.
-  if (config && config.v === 3) addProductBundles(bundles, config, input.cart.lines);
+  // v3/v4: bundles por produto vindos do `fn` dos produtos do carrinho.
+  if (config && (config.v === 3 || config.v === 4)) addProductBundles(bundles, config, input.cart.lines);
 
   // `perTrigger`: produtos do carrinho que valem como gatilho do bundle. Pela
   // segmentação; sem segmentação validável (sem `targets`), só os gatilhos
@@ -111,7 +114,7 @@ export function cartLinesDiscountsGenerateRun(input) {
   const eligibleCache = {};
   function eligibleTriggers(bundleId, cfg) {
     if (eligibleCache[bundleId]) return eligibleCache[bundleId];
-    const t = cfg.targets && ["products", "collections", "tags", "fn"].includes(cfg.targets.type) ? cfg.targets : null;
+    const t = cfg.targets && ["products", "collections", "collection_slot", "tags", "fn"].includes(cfg.targets.type) ? cfg.targets : null;
     const registered = bundleTriggers[bundleId] || new Set();
     const items = cfg.items || {};
     const first = [];
@@ -266,7 +269,7 @@ const V2_KINDS = { p: ["products", "productIds"], c: ["collections", "collection
  */
 function normalizeBundles(config) {
   if (!config) return {};
-  if (config.v !== 2 && config.v !== 3) return config.bundles || {};
+  if (config.v !== 2 && config.v !== 3 && config.v !== 4) return config.bundles || {};
   const labels = config.L || [];
   /** @type {Record<string, any>} */
   const out = {};
@@ -287,18 +290,29 @@ function normalizeBundles(config) {
     /** @type {any} */
     const entry = { enabled: true, items };
     if (e.u) entry.perTrigger = true;
-    const kind = e.t && V2_KINDS[e.t.k];
-    if (kind) entry.targets = { type: kind[0], [kind[1]]: (e.t.ids || []).map(String) };
+    if (e.t && e.t.k === "cs" && Number.isInteger(e.t.s) && e.t.s >= 0 && e.t.s < 3) {
+      entry.targets = { type: "collection_slot", collectionSlot: e.t.s };
+    } else {
+      const kind = e.t && V2_KINDS[e.t.k];
+      if (kind) entry.targets = { type: kind[0], [kind[1]]: (e.t.ids || []).map(String) };
+    }
     if (e.x) {
       entry.exclude = {
         productIds: (e.x.p || []).map(String),
         collectionIds: (e.x.c || []).map(String),
+        collectionSlot: Number.isInteger(e.x.cs) && e.x.cs >= 0 && e.x.cs < 3 ? e.x.cs : null,
         tags: (e.x.g || []).map(String),
       };
     }
     out[id] = entry;
   }
   return out;
+}
+
+/** Chaves ativas do v3: texto "3,7" (atual) ou lista [3, 7] (formato antigo). */
+function activeKeys(a) {
+  if (typeof a === "string") return a.split(",").filter((s) => s.trim() !== "").map(Number);
+  return Array.isArray(a) ? a.map(Number) : [];
 }
 
 /**
@@ -310,7 +324,7 @@ function normalizeBundles(config) {
  * @param {any[]} lines
  */
 function addProductBundles(bundles, config, lines) {
-  const active = new Set((config.a || []).map(Number));
+  const active = new Set(activeKeys(config.a));
   for (const line of lines) {
     const m = line.merchandise;
     if (!m || m.__typename !== "ProductVariant" || !m.product) continue;
@@ -370,15 +384,15 @@ function membershipOf(product) {
   for (const t of product.hasTags || []) {
     if (t && t.hasTag) tags.add(String(t.tag).toLowerCase());
   }
-  return { colls, tags };
+  return { colls, tags, slots: [!!product.c0, !!product.c1, !!product.c2] };
 }
 
 /**
  * O produto-gatilho está na segmentação do bundle?
  * Tipo desconhecido (ex.: metafield) não é validável aqui → elegível.
- * @param {{type?: string, productIds?: string[], collectionIds?: string[], tags?: string[]}} targets
+ * @param {{type?: string, productIds?: string[], collectionIds?: string[], collectionSlot?: number, tags?: string[]}} targets
  * @param {string} pid
- * @param {{colls: Set<string>, tags: Set<string>} | undefined} info
+ * @param {{colls: Set<string>, tags: Set<string>, slots?: boolean[]} | undefined} info
  */
 function isEligible(targets, pid, info) {
   if (targets.type === "products" || targets.type === "fn") {
@@ -387,6 +401,9 @@ function isEligible(targets, pid, info) {
   if (targets.type === "collections") {
     return !!info && (targets.collectionIds || []).some((id) => info.colls.has(String(id)));
   }
+  if (targets.type === "collection_slot") {
+    return !!info && !!info.slots && Number.isInteger(targets.collectionSlot) && !!info.slots[targets.collectionSlot];
+  }
   if (targets.type === "tags") {
     return !!info && (targets.tags || []).some((t) => info.tags.has(String(t).toLowerCase()));
   }
@@ -394,15 +411,16 @@ function isEligible(targets, pid, info) {
 }
 
 /**
- * O produto está nas exclusões do bundle (produto / collection / tag)?
- * @param {{productIds?: string[], collectionIds?: string[], tags?: string[]} | undefined} exclude
+ * O produto está nas exclusões do bundle (produto / collection / slot / tag)?
+ * @param {{productIds?: string[], collectionIds?: string[], collectionSlot?: number | null, tags?: string[]} | undefined} exclude
  * @param {string} pid
- * @param {{colls: Set<string>, tags: Set<string>} | undefined} info
+ * @param {{colls: Set<string>, tags: Set<string>, slots?: boolean[]} | undefined} info
  */
 function isExcluded(exclude, pid, info) {
   if (!exclude) return false;
   if ((exclude.productIds || []).some((id) => String(id) === pid)) return true;
   if (!info) return false;
+  if (Number.isInteger(exclude.collectionSlot) && info.slots && info.slots[exclude.collectionSlot]) return true;
   if ((exclude.collectionIds || []).some((id) => info.colls.has(String(id)))) return true;
   return (exclude.tags || []).some((t) => info.tags.has(String(t).toLowerCase()));
 }

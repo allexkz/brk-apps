@@ -1,0 +1,180 @@
+{
+  "payload": {
+    "export": "cart-lines-discounts-generate-run",
+    "target": "cart.lines.discounts.generate.run",
+    "input": {
+      "cart": {
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/0",
+            "quantity": 1,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "50.00"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "inAnyCollection": false,
+                "g0": false,
+                "g1": false,
+                "g2": true,
+                "g3": false,
+                "g4": false,
+                "g5": false
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/1",
+            "quantity": 1,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "10.00"
+              }
+            },
+            "merchandise": {
+              "__typename": "CustomProduct"
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/2",
+            "quantity": 1,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "40.00"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "inAnyCollection": false,
+                "g0": false,
+                "g1": false,
+                "g2": false,
+                "g3": false,
+                "g4": false,
+                "g5": false
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/3",
+            "quantity": 1,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "30.00"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "inAnyCollection": false,
+                "g0": false,
+                "g1": false,
+                "g2": true,
+                "g3": false,
+                "g4": false,
+                "g5": false
+              }
+            }
+          },
+          {
+            "id": "gid://shopify/CartLine/4",
+            "quantity": 1,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "20.00"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "inAnyCollection": false,
+                "g0": true,
+                "g1": true,
+                "g2": false,
+                "g3": false,
+                "g4": false,
+                "g5": false
+              }
+            }
+          }
+        ]
+      },
+      "discount": {
+        "discountClasses": [
+          "PRODUCT"
+        ],
+        "metafield": {
+          "jsonValue": {
+            "enabled": true,
+            "mode": "pairs-groups",
+            "g0": [
+              "gid://shopify/Collection/100"
+            ],
+            "g1": [
+              "gid://shopify/Collection/101"
+            ],
+            "g2": [
+              "gid://shopify/Collection/102"
+            ],
+            "groups": [
+              {
+                "id": "g0",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 0
+              },
+              {
+                "id": "g1",
+                "orderTags": [],
+                "enabled": true
+              },
+              {
+                "id": "g2",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 10
+              }
+            ]
+          }
+        }
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "productDiscountsAdd": {
+            "selectionStrategy": "ALL",
+            "candidates": [
+              {
+                "message": "10% OFF",
+                "targets": [
+                  {
+                    "cartLine": {
+                      "id": "gid://shopify/CartLine/0",
+                      "quantity": 1
+                    }
+                  },
+                  {
+                    "cartLine": {
+                      "id": "gid://shopify/CartLine/3",
+                      "quantity": 1
+                    }
+                  }
+                ],
+                "value": {
+                  "percentage": {
+                    "value": 10
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
