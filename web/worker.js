@@ -2,6 +2,8 @@ import { createRequestHandler } from "@remix-run/cloudflare";
 import * as build from "./build/server/index.js";
 import { drainSankhyaQueue } from "./app/personalizados.server";
 import { getSankhyaToken } from "./app/sankhya.server";
+import { drainClickupQueue } from "./app/clickup.server";
+import { getShopify } from "./app/shopify.server";
 
 const requestHandler = createRequestHandler(build);
 
@@ -30,12 +32,26 @@ export class SankhyaDrainer {
     try {
       const r = await drainSankhyaQueue(this.env, this.env.SESSIONS, SHOP_DOMAIN);
       console.log(`[drainer] processed=${r.processed} sent=${r.sent} pending=${r.pending} errors=${r.errors.length}${r.full ? " (lote cheio → próximo em 1 min)" : ""}`);
-      // Lote cheio (fila do D1 com mais itens vencidos): roda de novo em 1 min em vez de
-      // 15 — vazão em picos sem aumentar o tamanho (e o custo) de cada ciclo.
-      if (r.full) await this.state.storage.setAlarm(Date.now() + DRAIN_BURST_MS);
+      // Houve trabalho no Sankhya: roda de novo em 1 min em vez de 15. Atende o lote cheio
+      // (mais itens vencidos na fila) e o envio ao ClickUp, que usa um ciclo próprio por causa
+      // do limite de subrequests por execução.
+      if (r.processed > 0) await this.state.storage.setAlarm(Date.now() + DRAIN_BURST_MS);
+      else await this.drainClickup();
     } catch (e) {
       console.error("[drainer]", e?.message || e);
     }
+  }
+  // Envio automático ao ClickUp (botão da dashboard de personalizados). Desligado, só
+  // conclui a marcação de tarefas já criadas.
+  async drainClickup() {
+    const r = await drainClickupQueue(this.env, this.env.SESSIONS, SHOP_DOMAIN, async () => {
+      const { admin } = await getShopify(this.env).unauthenticated.admin(SHOP_DOMAIN);
+      return admin;
+    });
+    if (r.evaluated) {
+      console.log(`[clickup auto] evaluated=${r.evaluated} created=${r.created} errors=${r.errors.length}${r.errors.length ? ` ${r.errors.join(" | ")}` : ""}`);
+    }
+    if (r.more) await this.state.storage.setAlarm(Date.now() + DRAIN_BURST_MS);
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -51,6 +67,12 @@ export class SankhyaDrainer {
         const t = await getSankhyaToken(this.env, this.env.SESSIONS, true);
         out.authOk = true; out.tokenLen = t ? String(t).length : 0;
       } catch (e) { out.authOk = false; out.authErr = String(e?.message || e); }
+      // Acesso à Shopify fora de uma requisição do admin (usado pelo envio automático ao ClickUp).
+      try {
+        const { admin } = await getShopify(this.env).unauthenticated.admin(SHOP_DOMAIN);
+        const d = await (await admin.graphql(`query { shop { myshopifyDomain } }`)).json();
+        out.shopifyOk = d?.data?.shop?.myshopifyDomain === SHOP_DOMAIN;
+      } catch (e) { out.shopifyOk = false; out.shopifyErr = String(e?.message || e); }
       return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
     }
     await this.ensureAlarm();
