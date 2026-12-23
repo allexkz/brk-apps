@@ -513,6 +513,19 @@ async function processPersoJobsD1(env, kv, store, legacyIds = null) {
   }
 
   await store.saveJobs(updates);
+
+  // Envio automático ao ClickUp ligado: os gravados agora entram na fila dele. Falha aqui
+  // não afeta a gravação no Sankhya (o pedido segue em "Pendentes" para envio manual).
+  if (sent) {
+    try {
+      if ((await store.getClickupAuto()).on) {
+        await store.enqueueClickup(targetIds.filter((id) => updates[id]?.status === "sent"));
+      }
+    } catch (e) {
+      console.error("[perso clickup fila]", e?.message || e);
+    }
+  }
+
   const pending = targetIds.filter((id) => updates[id]?.status === "pending").length;
   return { processed: targetIds.length, sent, pending, errors, full: !legacyIds && targetIds.length >= QUEUE_LIMIT };
 }
