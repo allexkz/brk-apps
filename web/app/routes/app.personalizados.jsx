@@ -20,7 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getShopify } from "../shopify.server";
-import { loadSellers, findSellerForTags, normalizeStr } from "../vendedores";
+import { loadSellers } from "../vendedores";
 import { fetchNunotasByShopifyIds } from "../sankhya.server";
 import {
   SANKHYA_EMPRESA,
@@ -37,18 +37,17 @@ import {
 import { TABS, D1_TABS, PAGE_SIZES, DEFAULT_PAGE_SIZE, STUCK_MIN, BULK_CHUNK } from "../personalizados-shared";
 import {
   CU_NS,
-  CU_KEY,
   LEGACY_CLICKUP_DUAL_WRITE,
   loadPersoPage,
   mapStore,
   loadLegacySent,
-  setOrderClickupMetafields,
   syncClickupChunk,
   ensureClickupDefinitions,
   syncScanChunk,
   markScanDone,
   exportClickupLegacy,
 } from "../personalizados-page.server";
+import { sendOrdersToClickup } from "../clickup.server";
 import { getD1Store, exportToKv, reimportFromKv } from "../perso-store.server";
 
 // Store do estado Sankhya: D1 (custo constante) ou, sem PERSO_DB, os mapas antigos do KV.
@@ -61,28 +60,9 @@ async function storeFor(env, kv, shop) {
   return s;
 }
 
-// ── ClickUp (board "FORMATAÇÃO 2026", grupo "entrada diária") ──
-const CLICKUP_LIST_ID = "901306145937";
-const CU_STATUS = "entrada diária";
-const CU_FIELD_OS = "1f68f46f-4569-4e37-9958-aace1b9cfdf8"; // short_text
-const CU_FIELD_MODALIDADE = "159c6b1f-4768-4dc6-b821-72093b760cc2"; // labels
-const CU_OPT_ECOMMERCE = "53b618d5-b1f3-4eb9-b71d-0b8cbd941c1b";
-const CU_FIELD_VARIACAO = "34f07de1-6e6c-43ec-8c6c-b8558e2a91e9"; // labels
-const CU_OPT_VARIACAO = {
-  Masculina: "90513c40-69cb-45e7-b0b7-a5c510e381c7",
-  Feminina: "9d847e91-8473-4937-853c-ed766a405009",
-  Infantil: "13b37142-1a07-48af-9199-ec7e51806045",
-};
-// Fields resolvidos por NOME (id não hardcoded — gerenciados no ClickUp).
-const CU_FIELD_DATA_ENTRADA_NAME = "Data de Entrada"; // date — recebe o createdAt do pedido
-const CU_FIELD_SANKHYA_NAME = "Nº Sankhya"; // number/texto — recebe o NUNOTA do Sankhya
-const CU_FIELD_CANAL_NAME = "Canal"; // labels — recebe a loja (BRKAGRO/BRKFISHING/BRKMOTORS)
-const CU_CANAL = "BRKAGRO"; // label do "Canal" desta loja
-const CU_FIELD_VENDEDOR_NAME = "Vendedores E-commerce";
-
 const ORDER_TAG = "Nome Personalizado";
 
-// ── Helpers ClickUp / metafield ──
+// ── Metafield no formato antigo ──
 
 async function saveLegacySent(admin, shopId, sent) {
   const res = await admin.graphql(
@@ -98,48 +78,6 @@ async function saveLegacySent(admin, shopId, sent) {
   const data = await res.json();
   return data.data?.metafieldsSet?.userErrors || [];
 }
-
-async function clickupCreateTask(token, payload) {
-  const res = await fetch(`https://api.clickup.com/api/v2/list/${CLICKUP_LIST_ID}/task`, {
-    method: "POST",
-    headers: { Authorization: token, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(body?.err || body?.error || `ClickUp HTTP ${res.status}`);
-  }
-  return body; // { id, url, ... }
-}
-
-// Busca TODOS os custom fields da lista, indexados por nome normalizado. Os ids não
-// são hardcoded porque os fields/options são gerenciados no ClickUp; casamos por nome.
-async function clickupFields(token) {
-  const res = await fetch(`https://api.clickup.com/api/v2/list/${CLICKUP_LIST_ID}/field`, {
-    headers: { Authorization: token },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(body?.err || body?.error || `ClickUp fields HTTP ${res.status}`);
-  }
-  const byName = {};
-  for (const f of body?.fields || []) byName[normalizeStr(f.name)] = f;
-  return byName;
-}
-
-// id da option (de um field do tipo labels/drop_down) pelo nome da option.
-function clickupOptionId(field, optionName) {
-  for (const o of field?.type_config?.options || []) {
-    if (normalizeStr(o.name ?? o.label) === normalizeStr(optionName)) return o.id;
-  }
-  return null;
-}
-
-// Pedidos selecionados (com o metafield do ClickUp) — usado pelas actions.
-const NODES_QUERY = `query ($ids: [ID!]!) {
-  shop { primaryDomain { url } }
-  nodes(ids: $ids) { ... on Order { ${ORDER_FIELDS} clickup: metafield(namespace: "${CU_NS}", key: "${CU_KEY}") { value } } }
-}`;
 
 // ── Loader ──
 
@@ -193,8 +131,28 @@ export const loader = async ({ request, context }) => {
     }
   }
 
+  // Envio automático ao ClickUp: estado do botão, resumo e situação das linhas da página.
+  let auto = null;
+  if (store.kind === "d1") {
+    try {
+      const [state, autoCounts, states] = await Promise.all([
+        store.getClickupAuto(),
+        store.clickupCounts(),
+        store.getClickupStates((page?.rows || []).map((r) => r.legacyId)),
+      ]);
+      auto = { ...state, counts: autoCounts };
+      for (const r of page?.rows || []) {
+        const st = states[r.legacyId];
+        r.auto = st && !r.clickup ? { state: st.state, reason: st.reason } : null;
+      }
+    } catch (e) {
+      console.error("[personalizados clickup auto]", e?.message || e);
+    }
+  }
+
   return json({
     filters,
+    auto,
     page,
     error,
     sankhyaError,
@@ -355,6 +313,16 @@ export const action = async ({ request, context }) => {
       return json({ success: true, action: "setNunota", nunota: link.cab.nunota, ...summary });
     }
 
+    // Botão Ligar/Desligar do envio automático ao ClickUp.
+    if (intent === "setClickupAuto") {
+      const on = formData.get("on") === "1";
+      if (on && !context.env.CLICKUP_TOKEN) return json({ success: false, error: "CLICKUP_TOKEN não configurado no worker." });
+      const store = await getD1Store(context.env, kv, session.shop);
+      if (!store) return json({ success: false, error: "D1 (PERSO_DB) não configurado." });
+      await store.setClickupAuto(on);
+      return json({ success: true, action: "setClickupAuto", on });
+    }
+
     const token = context.env.CLICKUP_TOKEN;
     if (!token) return json({ success: false, error: "CLICKUP_TOKEN não configurado no worker." });
 
@@ -365,143 +333,45 @@ export const action = async ({ request, context }) => {
     const ids = JSON.parse(formData.get("ids") || "[]");
     if (ids.length === 0) return json({ success: false, error: "Nenhum pedido selecionado." });
 
-    const { sellers } = await loadSellers(admin);
     // Formato antigo (mapa da loja): só é lido/regravado com a gravação dupla LIGADA
     // (LEGACY_CLICKUP_DUAL_WRITE). Desligada, "já enviado" vem só do metafield do pedido e o
     // custo do envio não depende do histórico.
     const legacy = LEGACY_CLICKUP_DUAL_WRITE ? await loadLegacySent(admin) : { shopId: null, sent: {} };
-
-    const res = await admin.graphql(NODES_QUERY, { variables: { ids } });
-    const data = await res.json();
-    const shopDomain = data.data.shop.primaryDomain.url;
-    const orders = (data.data.nodes || []).filter(Boolean);
-
-    let created = 0;
-    let skipped = 0;
-    let skippedExpired = 0;
-    const errors = [];
-    const newlySent = []; // [{ orderGid, info }]
-
-    // Nº Sankhya dos selecionados: o que já temos + fresco do Sankhya (persiste só esses).
     const store = await storeFor(context.env, kv, session.shop);
-    const legacyIdsSel = orders.map((n) => n.legacyResourceId || numericId(n.id)).filter(Boolean);
-    const nunotas = await store.getNunotas(legacyIdsSel);
-    try {
-      const fetched = await fetchNunotasByShopifyIds(context.env, kv, legacyIdsSel, { empresa: SANKHYA_EMPRESA });
-      const found = {};
-      for (const [id, nu] of Object.entries(fetched)) if (nu != null) found[id] = nu;
-      if (Object.keys(found).length) {
-        Object.assign(nunotas, found);
-        await store.saveNunotas(found);
-      }
-    } catch (e) {
-      errors.push(`Sankhya: ${e.message}`);
-    }
 
-    // Custom fields do ClickUp resolvidos por nome (uma leitura, reaproveitada no lote).
-    let cuFields = null;
-    let cuFieldsError = null;
-    try {
-      cuFields = await clickupFields(token);
-    } catch (e) {
-      cuFieldsError = e.message;
-    }
-    const vendedorField = cuFields?.[normalizeStr(CU_FIELD_VENDEDOR_NAME)] || null;
-    const dataEntradaField = cuFields?.[normalizeStr(CU_FIELD_DATA_ENTRADA_NAME)] || null;
-    const sankhyaField = cuFields?.[normalizeStr(CU_FIELD_SANKHYA_NAME)] || null;
-    if (cuFields && !sankhyaField) {
-      errors.push(`Campo "${CU_FIELD_SANKHYA_NAME}" não existe no ClickUp — Nro Único não enviado. Crie o field na lista.`);
-    }
-    const canalField = cuFields?.[normalizeStr(CU_FIELD_CANAL_NAME)] || null;
-    const canalOptId = canalField ? clickupOptionId(canalField, CU_CANAL) : null;
-    if (cuFields && !canalField) {
-      errors.push(`Field "${CU_FIELD_CANAL_NAME}" não existe no ClickUp.`);
-    } else if (canalField && !canalOptId) {
-      errors.push(`Canal "${CU_CANAL}" sem option no field "${CU_FIELD_CANAL_NAME}" do ClickUp.`);
-    }
-
-    for (const node of orders) {
-      const od = buildOrderData(node, shopDomain);
-      // Pedido expirado (pagamento não concluído) nunca vira tarefa no ClickUp —
-      // vale inclusive para "Forçar reenvio". Pode continuar indo ao Sankhya.
-      if (od.expired) { skippedExpired++; continue; }
-      const alreadySent = Boolean(node.clickup?.value) || Boolean(legacy.sent[od.id]);
-      if (!force && alreadySent) { skipped++; continue; }
-      if (od.rawPersoCount === 0) { skipped++; continue; }
-
-      const seller = findSellerForTags(od.tags, sellers);
-      const nunota = nunotas[od.legacyId] ?? null;
-
-      const variacaoIds = od.variacao.map((v) => CU_OPT_VARIACAO[v]).filter(Boolean);
-      const custom_fields = [
-        { id: CU_FIELD_OS, value: `${od.legacyId}` },
-        { id: CU_FIELD_MODALIDADE, value: [CU_OPT_ECOMMERCE] },
-        { id: CU_FIELD_VARIACAO, value: variacaoIds },
-      ];
-      if (dataEntradaField) {
-        custom_fields.push({ id: dataEntradaField.id, value: new Date(od.createdAt).getTime() });
-      }
-      if (sankhyaField && nunota != null) {
-        const value = sankhyaField.type === "number" ? Number(nunota) : String(nunota);
-        custom_fields.push({ id: sankhyaField.id, value });
-      }
-      if (canalField && canalOptId) {
-        custom_fields.push({ id: canalField.id, value: [canalOptId] });
-      }
-
-      // Descrição: com atributos estruturados usa os blocos; só o vendedor no jeito ANTIGO
-      // (personalização na nota, sem atributos) usa a nota.
-      let description;
-      if (od.hasAttributes) {
-        description = od.description;
-      } else if (seller) {
-        description = od.note.trim() || od.description || "(pedido de vendedor sem nota)";
-      } else {
-        description = od.description;
-      }
-
-      if (seller) {
-        if (vendedorField) {
-          const optId = clickupOptionId(vendedorField, seller.name);
-          if (optId) {
-            custom_fields.push({ id: vendedorField.id, value: [optId] });
-          } else {
-            errors.push(`${od.name}: vendedor "${seller.name}" sem option no campo "${CU_FIELD_VENDEDOR_NAME}" do ClickUp.`);
+    const r = await sendOrdersToClickup({
+      admin,
+      token,
+      store: store.kind === "d1" ? store : null,
+      ids,
+      force,
+      isSentLegacy: (gid) => Boolean(legacy.sent[gid]),
+      // Nº Sankhya dos selecionados: o que já temos + fresco do Sankhya (persiste só esses).
+      loadNunotas: async (legacyIds, errors) => {
+        const nunotas = await store.getNunotas(legacyIds);
+        try {
+          const fetched = await fetchNunotasByShopifyIds(context.env, kv, legacyIds, { empresa: SANKHYA_EMPRESA });
+          const found = {};
+          for (const [id, nu] of Object.entries(fetched)) if (nu != null) found[id] = nu;
+          if (Object.keys(found).length) {
+            Object.assign(nunotas, found);
+            await store.saveNunotas(found);
           }
-        } else {
-          errors.push(`${od.name}: não foi possível ler o campo de vendedor no ClickUp (${cuFieldsError || "campo não encontrado"}).`);
+        } catch (e) {
+          errors.push(`Sankhya: ${e.message}`);
         }
-      }
+        return nunotas;
+      },
+    });
 
-      const payload = {
-        name: `Pedido ${nunota ?? od.name}`,
-        status: CU_STATUS,
-        description,
-        custom_fields,
-      };
-
-      try {
-        const task = await clickupCreateTask(token, payload);
-        const info = { taskId: task.id, url: task.url, name: od.name, sentAt: new Date().toISOString() };
-        newlySent.push({ orderGid: od.id, info });
-        legacy.sent[od.id] = info;
-        created++;
-      } catch (err) {
-        errors.push(`${od.name}: ${err.message}`);
-      }
+    // Gravação dupla no formato antigo (mapa da loja) — só se ligada (rollback).
+    if (LEGACY_CLICKUP_DUAL_WRITE && r.sent.length) {
+      for (const { orderGid, info } of r.sent) legacy.sent[orderGid] = info;
+      const legacyErrs = await saveLegacySent(admin, legacy.shopId, legacy.sent);
+      if (legacyErrs.length) r.errors.push(legacyErrs.map((e) => e.message).join(", "));
     }
 
-    if (newlySent.length) {
-      // 1) Metafields do pedido (fonte da dashboard: abas Pendentes/Enviados).
-      const mf = await setOrderClickupMetafields(admin, newlySent);
-      if (mf.errors.length) errors.push(`Marcação no pedido: ${mf.errors.join(", ")}`);
-      // 2) Gravação dupla no formato antigo (mapa da loja) — só se ligada (rollback).
-      if (LEGACY_CLICKUP_DUAL_WRITE) {
-        const legacyErrs = await saveLegacySent(admin, legacy.shopId, legacy.sent);
-        if (legacyErrs.length) errors.push(legacyErrs.map((e) => e.message).join(", "));
-      }
-    }
-
+    const { created, skipped, skippedExpired, errors } = r;
     return json({ success: true, action: "send", created, skipped, skippedExpired, errors });
   } catch (err) {
     if (err instanceof Response) throw err;
@@ -540,9 +410,21 @@ function SankhyaBadge({ st }) {
   return <s-badge tone={tone} title={st?.reason || undefined}>{label}</s-badge>;
 }
 
+// Situação do pedido no envio automático (enquanto não está "Enviado").
+const AUTO_BADGE = {
+  queued: { tone: "info", label: "Na fila automática" },
+  claimed: { tone: "info", label: "Enviando" },
+  created: { tone: "info", label: "Tarefa criada" },
+  blocked: { tone: "warning", label: "Envio manual" },
+  skipped: { tone: "neutral", label: "Não enviar" },
+  review: { tone: "critical", label: "Conferir no ClickUp" },
+};
+
 function ClickupBadge({ row }) {
   if (row.clickup) return <s-badge tone="success">Enviado</s-badge>;
   if (row.expired) return <s-badge tone="critical">Expirado — não enviar</s-badge>;
+  const auto = AUTO_BADGE[row.auto?.state];
+  if (auto) return <s-badge tone={auto.tone} title={row.auto.reason || undefined}>{auto.label}</s-badge>;
   return <s-badge tone="neutral">Pendente</s-badge>;
 }
 
@@ -626,7 +508,7 @@ function useBulk() {
 }
 
 export default function Personalizados() {
-  const { filters, page, error, sankhyaError, hasToken, storeKind } = useLoaderData();
+  const { filters, auto, page, error, sankhyaError, hasToken, storeKind } = useLoaderData();
   const actionData = useActionData();
   const submit = useSubmit();
   const navigation = useNavigation();
@@ -770,6 +652,17 @@ export default function Personalizados() {
       >
         Atualizar
       </s-button>
+      {auto && (
+        <s-button
+          slot="secondary-actions"
+          onClick={() => post(submit, { intent: "setClickupAuto", on: auto.on ? "0" : "1" })}
+          loading={busyIntent === "setClickupAuto" || undefined}
+          disabled={busyIntent === "setClickupAuto" || (!auto.on && !hasToken) || undefined}
+          accessibilityLabel={auto.on ? "Desligar o envio automático ao ClickUp" : "Ligar o envio automático ao ClickUp"}
+        >
+          {auto.on ? "Envio automático: Ligado" : "Envio automático: Desligado"}
+        </s-button>
+      )}
       <s-button
         slot="secondary-actions"
         onClick={refreshBanco}
@@ -785,8 +678,17 @@ export default function Personalizados() {
       <s-stack gap="base">
         <s-paragraph color="subdued">
           Pedidos com a personalização (SKU PE1198 / tag "{ORDER_TAG}") — gravada no Sankhya
-          automaticamente; o envio ao ClickUp é manual.
+          automaticamente.{" "}
+          {auto?.on
+            ? `Envio automático ao ClickUp ligado desde ${fmtDateTime(auto.at)}: vale para os pedidos gravados no Sankhya a partir desse momento, com pagamento confirmado e todas as personalizações completas.`
+            : "O envio ao ClickUp é manual."}
         </s-paragraph>
+        {auto && (auto.on || auto.counts.review > 0) && (
+          <s-paragraph color="subdued">
+            ClickUp automático: {auto.counts.queued} na fila · {auto.counts.blocked} para envio manual · {auto.counts.review} para
+            conferir no ClickUp. O motivo aparece nos detalhes do pedido.
+          </s-paragraph>
+        )}
 
         {!hasToken && (
           <s-banner tone="critical" heading="CLICKUP_TOKEN não configurado">
@@ -1128,6 +1030,8 @@ export default function Personalizados() {
 
             {active.sankhya?.reason && <s-paragraph color="subdued">Sankhya: {active.sankhya.reason}</s-paragraph>}
 
+            {active.auto?.reason && <s-paragraph color="subdued">ClickUp: {active.auto.reason}</s-paragraph>}
+
             {active.sankhya?.status !== "sent" && (
               <s-box padding="base" background="subdued" borderRadius="base">
                 <s-stack gap="small">
@@ -1214,6 +1118,18 @@ function ActionResult({ data }) {
           {data.skippedExpired > 0 && <s-paragraph>{data.skippedExpired} bloqueado(s) por estarem expirados (não enviados ao ClickUp).</s-paragraph>}
           {data.errors?.length > 0 && <s-paragraph>Erros: {data.errors.join(" · ")}</s-paragraph>}
         </s-stack>
+      </s-banner>
+    );
+  }
+  if (data.action === "setClickupAuto") {
+    return (
+      <s-banner
+        tone={data.on ? "success" : "info"}
+        heading={data.on ? "Envio automático ao ClickUp ligado." : "Envio automático ao ClickUp desligado."}
+      >
+        {data.on
+          ? "Os pedidos gravados no Sankhya a partir de agora serão enviados. Os anteriores continuam com envio manual."
+          : "Os pedidos que estavam na fila automática voltam para envio manual."}
       </s-banner>
     );
   }

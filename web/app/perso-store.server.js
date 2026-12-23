@@ -51,6 +51,16 @@ function rowToJob(r) {
   };
 }
 
+function clickupRow(r) {
+  let task = null;
+  try {
+    task = r.task_json ? JSON.parse(r.task_json) : null;
+  } catch {
+    task = null;
+  }
+  return { state: r.state, reason: r.reason ?? null, attempts: Number(r.attempts || 0), queuedAt: r.queued_at, task };
+}
+
 const UPSERT_SQL = `INSERT INTO perso_jobs
   (shop, legacy_id, name, order_created_at, status, retry, next_try_at, attempts, reason, seller,
    has_attrs, perso_json, nunota, nunota_manual, written, manual, status_at, updated_at)
@@ -291,6 +301,141 @@ export function d1Store(db, shop) {
           )
           .bind(shop),
       ]);
+    },
+
+    // ── Envio ao ClickUp (tabela perso_clickup, migração 0002) ──
+
+    // Botão Ligar/Desligar: { on, at } (at = última mudança).
+    async getClickupAuto() {
+      try {
+        const v = JSON.parse((await this.getMeta("clickup_auto")) || "null");
+        return { on: v?.on === true, at: v?.at || null };
+      } catch {
+        return { on: false, at: null };
+      }
+    },
+    // Desligar esvazia a fila: ao religar, só entram os pedidos gravados dali em diante.
+    async setClickupAuto(on) {
+      const value = { on: Boolean(on), at: nowISO() };
+      await this.setMeta("clickup_auto", JSON.stringify(value));
+      if (!on) await db.prepare(`DELETE FROM perso_clickup WHERE shop = ? AND state = 'queued'`).bind(shop).run();
+      return value;
+    },
+
+    // Pedidos recém-gravados no Sankhya entram na fila. Os já enviados, em envio ou em
+    // conferência ("review") não voltam; os "blocked" são reavaliados após nova gravação.
+    async enqueueClickup(ids) {
+      if (!ids?.length) return;
+      const now = nowISO();
+      await db
+        .prepare(
+          `INSERT INTO perso_clickup (shop, legacy_id, state, next_try_at, queued_at, updated_at)
+           SELECT ?, value, 'queued', ?, ?, ? FROM json_each(?) WHERE true
+           ON CONFLICT (shop, legacy_id) DO UPDATE SET state = 'queued', reason = NULL, attempts = 0,
+             next_try_at = excluded.next_try_at, queued_at = excluded.queued_at, updated_at = excluded.updated_at
+           WHERE state = 'blocked'`
+        )
+        .bind(shop, now, now, now, JSON.stringify(ids.map(String)))
+        .run();
+    },
+
+    // Vencidos: marcações pendentes ("created") e, se `includeQueued`, a fila do automático.
+    async getClickupQueue(nowIso, limit, includeQueued) {
+      const rows = await all(
+        `SELECT * FROM perso_clickup WHERE shop = ? AND state IN (${includeQueued ? "'created','queued'" : "'created'"})
+           AND next_try_at <= ? ORDER BY next_try_at LIMIT ?`,
+        shop,
+        nowIso,
+        limit
+      );
+      const out = {};
+      for (const r of rows) out[r.legacy_id] = clickupRow(r);
+      return out;
+    },
+
+    async getClickupStates(ids) {
+      if (!ids?.length) return {};
+      const rows = await all(
+        `SELECT * FROM perso_clickup WHERE shop = ? AND legacy_id IN (SELECT value FROM json_each(?))`,
+        shop,
+        JSON.stringify(ids.map(String))
+      );
+      const out = {};
+      for (const r of rows) out[r.legacy_id] = clickupRow(r);
+      return out;
+    },
+
+    // Reserva para o envio manual. Retorna o Set dos ids reservados. Ficam de fora os que
+    // estão em envio ou foram enviados há instantes e, sem `force`, os que já têm tarefa.
+    async claimClickup(ids, { staleIso, force = false }) {
+      if (!ids.length) return new Set();
+      const now = nowISO();
+      const rows = await all(
+        `INSERT INTO perso_clickup (shop, legacy_id, state, queued_at, updated_at)
+         SELECT ?, value, 'claimed', ?, ? FROM json_each(?) WHERE true
+         ON CONFLICT (shop, legacy_id) DO UPDATE SET state = 'claimed', reason = NULL, updated_at = excluded.updated_at
+         WHERE ${force
+           ? "NOT (state = 'claimed' AND updated_at >= ?)"
+           : "NOT (state = 'created' OR (state IN ('claimed', 'done') AND updated_at >= ?))"}
+         RETURNING legacy_id`,
+        shop,
+        now,
+        now,
+        JSON.stringify(ids.map(String)),
+        staleIso
+      );
+      return new Set(rows.map((r) => String(r.legacy_id)));
+    },
+
+    // Reserva do automático: só se o pedido ainda está na fila.
+    async claimClickupQueued(id) {
+      const rows = await all(
+        `UPDATE perso_clickup SET state = 'claimed', updated_at = ? WHERE shop = ? AND legacy_id = ? AND state = 'queued' RETURNING legacy_id`,
+        nowISO(),
+        shop,
+        String(id)
+      );
+      return rows.length > 0;
+    },
+
+    // UPDATE (não cria linha): um item removido da fila ao desligar não volta. `from`: só muda
+    // se o estado ainda for esse (o envio manual pode ter reservado o pedido no intervalo).
+    async setClickup(id, { state, reason = null, attempts = 0, nextTryAt = null, task = null, from = null }) {
+      await db
+        .prepare(
+          `UPDATE perso_clickup SET state = ?, reason = ?, attempts = ?, next_try_at = ?, task_json = ?, updated_at = ?
+           WHERE shop = ? AND legacy_id = ? AND state = COALESCE(?, state)`
+        )
+        .bind(state, reason, attempts, nextTryAt, task ? JSON.stringify(task) : null, nowISO(), shop, String(id), from)
+        .run();
+    },
+
+    async finishClickup(ids) {
+      await db
+        .prepare(
+          `UPDATE perso_clickup SET state = 'done', reason = NULL, next_try_at = NULL, updated_at = ?
+           WHERE shop = ? AND legacy_id IN (SELECT value FROM json_each(?))`
+        )
+        .bind(nowISO(), shop, JSON.stringify(ids.map(String)))
+        .run();
+    },
+
+    async expireClickupClaims(staleIso, reason) {
+      await db
+        .prepare(`UPDATE perso_clickup SET state = 'review', reason = ?, updated_at = ? WHERE shop = ? AND state = 'claimed' AND updated_at < ?`)
+        .bind(reason, nowISO(), shop, staleIso)
+        .run();
+    },
+
+    // Resumo da tela: na fila, para envio manual e para conferência.
+    async clickupCounts() {
+      const rows = await all(
+        `SELECT state, COUNT(*) AS c FROM perso_clickup WHERE shop = ? AND state IN ('queued','blocked','review') GROUP BY state`,
+        shop
+      );
+      const out = { queued: 0, blocked: 0, review: 0 };
+      for (const r of rows) out[r.state] = Number(r.c || 0);
+      return out;
     },
 
     async getMeta(key) {
