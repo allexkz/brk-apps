@@ -19,7 +19,7 @@
 // IMPORTANTE: manter este módulo livre de React/Polaris — o worker.js o importa direto.
 
 import { findSellerForTags } from "./vendedores";
-import { fetchCabByNunota, fetchNunotasByShopifyIds, sendPersonalizationsToSankhya } from "./sankhya.server";
+import { fetchCabByNunota, fetchNunotasByShopifyIds, sendPersonalizationsToSankhya, splitKitSku } from "./sankhya.server";
 import { getD1Store } from "./perso-store.server";
 
 // ── Pipeline no D1 (custo constante) ──
@@ -129,7 +129,9 @@ export function buildOrderData(order, shopDomain) {
   for (const p of persos) {
     const props = attrsToObj(p.customAttributes);
     const garmentSku = props["Produto"] || "";
-    const ref = skuMap[garmentSku] || {};
+    // SKU de kit ("A_B"): as peças estão no pedido com os SKUs separados.
+    const kitRefs = skuMap[garmentSku] ? null : (splitKitSku(garmentSku) || []).map((s) => [s, skuMap[s] || {}]);
+    const ref = skuMap[garmentSku] || (kitRefs && kitRefs[0]?.[1]) || {};
     blocks.push(
       [
         `${garmentSku} ${ref.url || ""}`.trim(),
@@ -139,8 +141,15 @@ export function buildOrderData(order, shopDomain) {
         `Arte Referência: ${props["Arte"] || ""}`,
       ].join("\n")
     );
-    if (garmentSku) variacoes.add(classifyGarment(garmentSku, ref.title));
-    if (ref.productId) garmentProductIds.add(ref.productId);
+    if (kitRefs && kitRefs.length) {
+      for (const [s, r] of kitRefs) {
+        variacoes.add(classifyGarment(s, r.title));
+        if (r.productId) garmentProductIds.add(r.productId);
+      }
+    } else {
+      if (garmentSku) variacoes.add(classifyGarment(garmentSku, ref.title));
+      if (ref.productId) garmentProductIds.add(ref.productId);
+    }
     personalizations.push({
       sku: garmentSku,
       title: ref.title || "",
@@ -416,7 +425,7 @@ async function updateSankhyaStatus(kv, shop, updates) {
 // Erro de "produto não encontrado" é permanente (só resolve corrigindo o cadastro),
 // então NÃO deve ser re-tentado pelo cron. Os demais (API/rede) são transitórios.
 function isPermanentError(msg) {
-  return /n[ãa]o encontrados/i.test(String(msg || ""));
+  return /n[ãa]o encontrados|conferir manualmente/i.test(String(msg || ""));
 }
 
 // Razão padrão de um job aguardando a NUNOTA sincronizar no Sankhya. Constante (não muda
