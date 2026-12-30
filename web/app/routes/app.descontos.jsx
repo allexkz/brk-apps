@@ -24,10 +24,19 @@ import {
   Box,
   Checkbox,
   DataTable,
+  InlineGrid,
+  Tag,
 } from "@shopify/polaris";
 import { useAppBridge } from "@shopify/app-bridge-react";
 
 import { getShopify } from "../shopify.server";
+import DateTimeField, { formatInTz } from "../date-time-field";
+import {
+  MAX_GROUPS,
+  buildPairsGroupsMetafields,
+  emptyGroup,
+  pairsCampaignFromSaved,
+} from "../pairs-groups";
 
 // Config lives on the discount node's app-reserved metafield. The Function
 // reads it via `discount.metafield(namespace: "$app:descontos-personalizados",
@@ -35,6 +44,9 @@ import { getShopify } from "../shopify.server";
 // variable through [extensions.input.variables] in shopify.extension.toml.
 const METAFIELD_NAMESPACE = "$app:descontos-personalizados";
 const METAFIELD_KEY = "config";
+// Dados só da tela (nome do grupo, título/imagem das coleções). A function não lê: o
+// metafield `config` precisa caber em 10.000 bytes para chegar até ela.
+const UI_METAFIELD_KEY = "ui";
 const FUNCTION_TITLE = "Descontos Personalizados";
 const DISCOUNT_TITLE = "Descontos Personalizados";
 const SHIPPING_DISCOUNT_TITLE = "Frete Grátis por Coleção";
@@ -71,20 +83,21 @@ async function findFunction(admin) {
 
 async function findExistingDiscount(admin) {
   const res = await admin.graphql(
-    `query ($ns: String!, $key: String!) {
+    `query ($ns: String!, $key: String!, $uiKey: String!) {
       discountNodes(first: 50, query: "title:${DISCOUNT_TITLE}*") {
         edges {
           node {
             id
             discount {
-              ... on DiscountAutomaticApp { title status }
+              ... on DiscountAutomaticApp { title status startsAt endsAt }
             }
             metafield(namespace: $ns, key: $key) { value }
+            ui: metafield(namespace: $ns, key: $uiKey) { value }
           }
         }
       }
     }`,
-    { variables: { ns: METAFIELD_NAMESPACE, key: METAFIELD_KEY } }
+    { variables: { ns: METAFIELD_NAMESPACE, key: METAFIELD_KEY, uiKey: UI_METAFIELD_KEY } }
   );
   const data = await res.json();
   return data.data.discountNodes.edges.find(
@@ -195,6 +208,9 @@ export const loader = async ({ request, context }) => {
 
   const rawValue = existing?.metafield?.value;
   const config = rawValue ? JSON.parse(rawValue) : null;
+  const uiRaw = existing?.ui?.value;
+  // Campanha de pares (grupos de coleções). Config antiga vira o Grupo 1.
+  const pairs = pairsCampaignFromSaved(config, uiRaw ? JSON.parse(uiRaw) : null);
 
   // Campanha de frete grátis (desconto separado + log de pedidos).
   const shipping = await findShippingDiscount(admin);
@@ -208,13 +224,21 @@ export const loader = async ({ request, context }) => {
     ? await findTaggedShippingOrders(admin, shippingTags)
     : [];
 
+  // Fuso da loja: o período da campanha é exibido/editado nele (não no do navegador).
+  const tzRes = await admin.graphql(`query { shop { ianaTimezone } }`);
+  const shopTimeZone =
+    (await tzRes.json()).data?.shop?.ianaTimezone || "America/Sao_Paulo";
+
   // Campanha progressiva (desconto de produto por faixa de quantidade).
   const progressive = await findProgressiveDiscount(admin);
   const progressiveRaw = progressive?.metafield?.value;
   const progressiveConfig = progressiveRaw ? JSON.parse(progressiveRaw) : null;
 
   return json({
-    config,
+    pairs,
+    hasPairsConfig: Boolean(config),
+    pairsStartsAt: existing?.discount?.startsAt ?? null,
+    pairsEndsAt: existing?.discount?.endsAt ?? null,
     hasFn: Boolean(fn),
     hasDiscount: Boolean(existing),
     discountStatus: existing?.discount?.status ?? null,
@@ -223,6 +247,7 @@ export const loader = async ({ request, context }) => {
     shippingStatus: shipping?.discount?.status ?? null,
     shippingStartsAt: shipping?.discount?.startsAt ?? null,
     shippingEndsAt: shipping?.discount?.endsAt ?? null,
+    shopTimeZone,
     shippingOrders,
     shippingHasTags: shippingTags.length > 0,
     progressiveConfig,
@@ -240,16 +265,8 @@ export const action = async ({ request, context }) => {
     const formData = await request.formData();
     const intent = formData.get("intent");
 
-    const buildConfigValue = ({ enabled, percentage, collections, orderTags }) =>
-      JSON.stringify({
-        enabled,
-        percentage,
-        collectionIds: collections.map((c) => c.id),
-        collections,
-        orderTags: orderTags ?? [],
-      });
-
-    const upsertDiscount = async (configValue) => {
+    // Campanha de pares: `config` (function) + `ui` (tela) + período nativo da discount.
+    const upsertDiscount = async ({ configValue, uiValue, startsAt, endsAt }) => {
       const fn = await findFunction(admin);
       const existing = await findExistingDiscount(admin);
 
@@ -268,8 +285,22 @@ export const action = async ({ request, context }) => {
           value: configValue,
         },
       ];
+      if (uiValue) {
+        metafields.push({
+          namespace: METAFIELD_NAMESPACE,
+          key: UI_METAFIELD_KEY,
+          type: "json",
+          value: uiValue,
+        });
+      }
 
       if (existing) {
+        const automaticAppDiscount = { metafields };
+        // Só mexe nas datas quando vieram do "salvar" (o liga/desliga não passa datas).
+        if (typeof startsAt !== "undefined") {
+          if (startsAt) automaticAppDiscount.startsAt = startsAt;
+          automaticAppDiscount.endsAt = endsAt ?? null;
+        }
         const res = await admin.graphql(
           `mutation discountAutomaticAppUpdate($id: ID!, $automaticAppDiscount: DiscountAutomaticAppInput!) {
             discountAutomaticAppUpdate(id: $id, automaticAppDiscount: $automaticAppDiscount) {
@@ -277,10 +308,7 @@ export const action = async ({ request, context }) => {
             }
           }`,
           {
-            variables: {
-              id: existing.id,
-              automaticAppDiscount: { metafields },
-            },
+            variables: { id: existing.id, automaticAppDiscount },
           }
         );
         const data = await res.json();
@@ -302,7 +330,8 @@ export const action = async ({ request, context }) => {
                 title: DISCOUNT_TITLE,
                 functionId: fn.id,
                 discountClasses: ["PRODUCT"],
-                startsAt: new Date().toISOString(),
+                startsAt: startsAt || new Date().toISOString(),
+                endsAt: endsAt ?? null,
                 combinesWith: {
                   orderDiscounts: true,
                   productDiscounts: true,
@@ -492,34 +521,39 @@ export const action = async ({ request, context }) => {
     };
 
     if (intent === "save") {
-      const percentage = parseInt(formData.get("percentage"), 10);
-      const collections = JSON.parse(formData.get("collections") || "[]");
       const enabled = formData.get("enabled") === "true";
-      const orderTags = parseTags(formData.get("orderTags"));
-
-      if (!collections.length) {
-        return json({ success: false, error: "Selecione pelo menos uma coleção." });
+      const startsAt = formData.get("startsAt") || null;
+      const endsAt = formData.get("endsAt") || null;
+      const groups = JSON.parse(formData.get("groups") || "[]").map((g) => ({
+        ...g,
+        orderTags: parseTags(g.orderTags),
+      }));
+      if (endsAt && startsAt && new Date(endsAt) <= new Date(startsAt)) {
+        return json({ success: false, error: "O fim da campanha precisa ser depois do início." });
       }
-      if (!percentage || percentage <= 0 || percentage > 100) {
-        return json({ success: false, error: "Informe uma porcentagem entre 1 e 100." });
-      }
 
-      const configValue = buildConfigValue({ enabled, percentage, collections, orderTags });
-      const result = await upsertDiscount(configValue);
+      const built = buildPairsGroupsMetafields({ enabled, groups });
+      if (built.error) return json({ success: false, error: built.error });
+      const result = await upsertDiscount({
+        configValue: built.config,
+        uiValue: built.ui,
+        startsAt,
+        endsAt,
+      });
       if (result.error) return json({ success: false, error: result.error });
       return json({ success: true, action: "save", warning: result.warning });
     }
 
     if (intent === "toggle") {
-      const currentConfig = JSON.parse(formData.get("currentConfig"));
-      const newEnabled = !currentConfig.enabled;
-      const configValue = buildConfigValue({
-        enabled: newEnabled,
-        percentage: currentConfig.percentage,
-        collections: currentConfig.collections || [],
-        orderTags: currentConfig.orderTags || [],
+      // Lê a config salva (não a da tela) e só inverte o liga/desliga, mantendo o resto.
+      const existing = await findExistingDiscount(admin);
+      const raw = existing?.metafield?.value;
+      if (!raw) return json({ success: false, error: "Salve a campanha antes de ativá-la." });
+      const current = JSON.parse(raw);
+      const newEnabled = !current.enabled;
+      const result = await upsertDiscount({
+        configValue: JSON.stringify({ ...current, enabled: newEnabled }),
       });
-      const result = await upsertDiscount(configValue);
       if (result.error) return json({ success: false, error: result.error });
       return json({ success: true, action: "toggle", enabled: newEnabled, warning: result.warning });
     }
@@ -637,19 +671,12 @@ export const action = async ({ request, context }) => {
 
 // ── Component ─────────────────────────────────────────────────────────────
 
-// ISO (UTC) → valor de <input type="datetime-local"> no fuso do navegador.
-function isoToLocalInput(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
-}
-
 export default function Descontos() {
   const {
-    config,
+    pairs,
+    hasPairsConfig,
+    pairsStartsAt,
+    pairsEndsAt,
     hasFn,
     hasDiscount,
     discountStatus,
@@ -658,6 +685,7 @@ export default function Descontos() {
     shippingStatus,
     shippingStartsAt,
     shippingEndsAt,
+    shopTimeZone,
     shippingOrders,
     shippingHasTags,
     progressiveConfig,
@@ -672,13 +700,18 @@ export default function Descontos() {
 
   const isSubmitting = navigation.state === "submitting";
 
-  const [collections, setCollections] = useState(config?.collections ?? []);
-  const [percentage, setPercentage] = useState(
-    config ? String(config.percentage) : "20"
+  // ── Pares por grupos de coleções ──────────────────────────────────────
+  // Tags ficam como texto ("a, b") na tela; a action converte para lista.
+  const [groups, setGroups] = useState(() =>
+    (pairs.groups.length ? pairs.groups : [emptyGroup(0)]).map((g) => ({
+      ...g,
+      orderTags: (g.orderTags || []).join(", "),
+    }))
   );
-  const [tagsInput, setTagsInput] = useState(
-    (config?.orderTags ?? []).join(", ")
-  );
+  const [pairsEnabled, setPairsEnabled] = useState(pairs.enabled);
+  // ISO UTC (ou "") — o DateTimeField converte de/para o fuso da loja.
+  const [pairStart, setPairStart] = useState(pairsStartsAt ?? "");
+  const [pairEnd, setPairEnd] = useState(pairsEndsAt ?? "");
   const [shipColls, setShipColls] = useState(shippingConfig?.collections ?? []);
   const [shipMinSubtotal, setShipMinSubtotal] = useState(
     shippingConfig?.minSubtotal ? String(shippingConfig.minSubtotal) : ""
@@ -686,8 +719,9 @@ export default function Descontos() {
   const [shipEnabled, setShipEnabled] = useState(
     shippingConfig?.enabled ?? true
   );
-  const [shipStart, setShipStart] = useState(isoToLocalInput(shippingStartsAt));
-  const [shipEnd, setShipEnd] = useState(isoToLocalInput(shippingEndsAt));
+  // ISO UTC (ou "") — o DateTimeField converte de/para o fuso da loja.
+  const [shipStart, setShipStart] = useState(shippingStartsAt ?? "");
+  const [shipEnd, setShipEnd] = useState(shippingEndsAt ?? "");
   const [shipTagsInput, setShipTagsInput] = useState(
     (shippingConfig?.orderTags ?? []).join(", ")
   );
@@ -712,46 +746,102 @@ export default function Descontos() {
     (progressiveConfig?.orderTags ?? []).join(", ")
   );
 
-  const handlePickCollections = useCallback(async () => {
-    const selected = await shopify.resourcePicker({
-      type: "collection",
-      multiple: true,
-      action: "select",
-      selectionIds: collections.map((c) => ({ id: c.id })),
-    });
-    if (!selected || selected.length === 0) return;
-    setCollections(
-      selected.map((c) => ({
-        id: c.id,
-        title: c.title,
-        image: c.image?.originalSrc ?? c.image?.url ?? null,
-      }))
-    );
-  }, [shopify, collections]);
-
-  const handleRemoveCollection = useCallback((id) => {
-    setCollections((prev) => prev.filter((c) => c.id !== id));
+  const updateGroup = useCallback((index, patch) => {
+    setGroups((prev) => prev.map((g, i) => (i === index ? { ...g, ...patch } : g)));
   }, []);
 
+  const addGroup = useCallback(() => {
+    setGroups((prev) =>
+      prev.length >= MAX_GROUPS
+        ? prev
+        : [...prev, { ...emptyGroup(prev.length), orderTags: "" }]
+    );
+  }, []);
+
+  const removeGroup = useCallback((index) => {
+    setGroups((prev) => prev.filter((_, i) => i !== index));
+  }, []);
+
+  const moveGroup = useCallback((index, delta) => {
+    setGroups((prev) => {
+      const to = index + delta;
+      if (to < 0 || to >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[to]] = [next[to], next[index]];
+      return next;
+    });
+  }, []);
+
+  const pickGroupCollections = useCallback(
+    async (index) => {
+      const selected = await shopify.resourcePicker({
+        type: "collection",
+        multiple: true,
+        action: "select",
+        selectionIds: groups[index].collections.map((c) => ({ id: c.id })),
+      });
+      if (!selected || selected.length === 0) return;
+      updateGroup(index, {
+        collections: selected.map((c) => ({
+          id: c.id,
+          title: c.title,
+          image: c.image?.originalSrc ?? c.image?.url ?? null,
+        })),
+      });
+    },
+    [shopify, groups, updateGroup]
+  );
+
+  // Mesma validação da action (tamanho da config, limites, % por grupo).
+  const pairsValidation = buildPairsGroupsMetafields({
+    enabled: pairsEnabled,
+    groups: groups.map((g) => ({ ...g, orderTags: parseTags(g.orderTags) })),
+  });
+  // Fim antes do início a Shopify recusa; fim no passado salvaria a campanha já encerrada.
+  const pairEndError =
+    pairEnd && pairStart && new Date(pairEnd) <= new Date(pairStart)
+      ? "O fim precisa ser depois do início."
+      : pairEnd && new Date(pairEnd) <= new Date()
+        ? "Essa data já passou: a campanha seria salva já encerrada."
+        : undefined;
+  const canSave = !pairsValidation.error && !pairEndError && !isSubmitting;
+
   const handleSave = useCallback(() => {
-    const pct = parseInt(percentage, 10);
-    if (!collections.length || !pct || pct <= 0 || pct > 100) return;
+    if (pairsValidation.error || pairEndError) return;
     const fd = new FormData();
     fd.set("intent", "save");
-    fd.set("percentage", String(pct));
-    fd.set("collections", JSON.stringify(collections));
-    fd.set("enabled", config?.enabled ? "true" : "false");
-    fd.set("orderTags", tagsInput);
+    fd.set("groups", JSON.stringify(groups));
+    fd.set("enabled", pairsEnabled ? "true" : "false");
+    if (pairStart) fd.set("startsAt", pairStart);
+    if (pairEnd) fd.set("endsAt", pairEnd);
     submit(fd, { method: "post" });
-  }, [collections, percentage, config, tagsInput, submit]);
+  }, [groups, pairsEnabled, pairStart, pairEnd, pairsValidation.error, pairEndError, submit]);
 
   const handleToggle = useCallback(() => {
-    if (!config) return;
     const fd = new FormData();
     fd.set("intent", "toggle");
-    fd.set("currentConfig", JSON.stringify(config));
     submit(fd, { method: "post" });
-  }, [config, submit]);
+  }, [submit]);
+
+  // Situação real: liga/desliga da tela E o período nativo da Shopify (status).
+  const pairsExpired =
+    discountStatus === "EXPIRED" ||
+    (pairsEndsAt && new Date(pairsEndsAt) <= new Date());
+  const pairsPhase = pairsExpired
+    ? "expired"
+    : !pairs.enabled
+      ? "off"
+      : discountStatus === "SCHEDULED"
+        ? "scheduled"
+        : "live";
+  const pairsSummary = pairs.groups
+    .filter((g) => g.enabled)
+    .map((g) =>
+      g.legacyBoth
+        ? `${g.name}: ${g.percentage}% nas duas peças`
+        : `${g.name}: ${g.percentage}% na 2ª peça`
+    )
+    .join(" · ");
 
   // ── Frete grátis ──────────────────────────────────────────────────────
   const handlePickShipColls = useCallback(async () => {
@@ -776,21 +866,42 @@ export default function Descontos() {
   }, []);
 
   const shipMinNum = Math.max(0, parseFloat(shipMinSubtotal) || 0);
+  // Fim antes do início a Shopify recusa; fim no passado salvaria a campanha já encerrada.
+  const shipEndError =
+    shipEnd && shipStart && new Date(shipEnd) <= new Date(shipStart)
+      ? "O fim precisa ser depois do início."
+      : shipEnd && new Date(shipEnd) <= new Date()
+        ? "Essa data já passou: a campanha seria salva já encerrada."
+        : undefined;
   const canSaveShipping =
-    (shipColls.length > 0 || shipMinNum > 0) && !isSubmitting;
+    (shipColls.length > 0 || shipMinNum > 0) && !shipEndError && !isSubmitting;
 
   const handleSaveShipping = useCallback(() => {
     if (!shipColls.length && shipMinNum <= 0) return;
+    if (shipEndError) return;
     const fd = new FormData();
     fd.set("intent", "save-shipping");
     fd.set("collections", JSON.stringify(shipColls));
     fd.set("minSubtotal", String(shipMinNum));
     fd.set("enabled", shipEnabled ? "true" : "false");
     fd.set("orderTags", shipTagsInput);
-    if (shipStart) fd.set("startsAt", new Date(shipStart).toISOString());
-    if (shipEnd) fd.set("endsAt", new Date(shipEnd).toISOString());
+    if (shipStart) fd.set("startsAt", shipStart);
+    if (shipEnd) fd.set("endsAt", shipEnd);
     submit(fd, { method: "post" });
-  }, [shipColls, shipMinNum, shipEnabled, shipStart, shipEnd, shipTagsInput, submit]);
+  }, [shipColls, shipMinNum, shipEnabled, shipStart, shipEnd, shipEndError, shipTagsInput, submit]);
+
+  // Situação real da campanha: o liga/desliga da tela (config.enabled) E o período nativo
+  // da Shopify (status). Antes o banner só olhava o enabled e seguia "ativo" depois do fim.
+  const shippingExpired =
+    shippingStatus === "EXPIRED" ||
+    (shippingEndsAt && new Date(shippingEndsAt) <= new Date());
+  const shippingPhase = shippingExpired
+    ? "expired"
+    : !shippingConfig?.enabled
+      ? "off"
+      : shippingStatus === "SCHEDULED"
+        ? "scheduled"
+        : "live";
 
   const handleToggleShipping = useCallback(() => {
     if (!shippingConfig) return;
@@ -877,16 +988,11 @@ export default function Descontos() {
     submit(fd, { method: "post" });
   }, [progressiveConfig, submit]);
 
-  const isEnabled = Boolean(config?.enabled);
-  const pctNum = parseInt(percentage, 10);
-  const canSave =
-    collections.length > 0 && pctNum > 0 && pctNum <= 100 && !isSubmitting;
-
   return (
     <Page
       fullWidth
       title="Descontos Personalizados"
-      subtitle="Aplica uma % de desconto a cada PAR de itens das coleções escolhidas. Em quantidade ímpar, a unidade mais barata fica sem desconto."
+      subtitle="Pares por coleção: em cada par de peças do mesmo grupo, a 2ª peça (a mais barata) recebe a % do grupo — ex.: 40% OFF na 2ª peça."
     >
       <BlockStack gap="500">
         {!hasFn && (
@@ -898,36 +1004,65 @@ export default function Descontos() {
           </Banner>
         )}
 
-        {hasDiscount && config && (
+        <Text as="h2" variant="headingLg">
+          Pares por coleção
+        </Text>
+
+        {hasDiscount && hasPairsConfig && (
           <Banner
-            tone={isEnabled ? "success" : "warning"}
-            title={isEnabled ? "Campanha ativa" : "Campanha desativada"}
+            tone={
+              pairsPhase === "live"
+                ? "success"
+                : pairsPhase === "expired"
+                  ? "critical"
+                  : pairsPhase === "scheduled"
+                    ? "info"
+                    : "warning"
+            }
+            title={
+              {
+                live: "Campanha de pares ativa",
+                scheduled: "Campanha de pares agendada",
+                expired: "Campanha de pares encerrada",
+                off: "Campanha de pares desativada",
+              }[pairsPhase]
+            }
           >
             <InlineStack gap="300" blockAlign="center">
               <Text as="p">
-                {isEnabled
-                  ? `${config.percentage}% OFF a cada par de itens em ${
-                      (config.collections || []).length
-                    } coleção(ões).`
-                  : "A campanha está salva mas não está aplicando descontos."}
+                {pairsPhase === "expired"
+                  ? `Encerrou em ${formatInTz(pairsEndsAt, shopTimeZone)}. Para reabrir, escolha uma nova data de fim e salve.`
+                  : pairsPhase === "off"
+                    ? "A campanha está salva mas não está aplicando descontos."
+                    : `${
+                        pairsPhase === "scheduled"
+                          ? `Começa em ${formatInTz(pairsStartsAt, shopTimeZone)}. `
+                          : ""
+                      }${pairsSummary || "Nenhum grupo ligado."}${
+                        pairsEndsAt
+                          ? ` — até ${formatInTz(pairsEndsAt, shopTimeZone)}`
+                          : ""
+                      }`}
               </Text>
-              <Button
-                variant={isEnabled ? "plain" : "primary"}
-                tone={isEnabled ? "critical" : undefined}
-                onClick={handleToggle}
-                loading={
-                  isSubmitting &&
-                  navigation.formData?.get("intent") === "toggle"
-                }
-              >
-                {isEnabled ? "Desativar" : "Ativar"}
-              </Button>
+              {pairsPhase !== "expired" && (
+                <Button
+                  variant={pairs.enabled ? "plain" : "primary"}
+                  tone={pairs.enabled ? "critical" : undefined}
+                  onClick={handleToggle}
+                  loading={
+                    isSubmitting &&
+                    navigation.formData?.get("intent") === "toggle"
+                  }
+                >
+                  {pairs.enabled ? "Desativar" : "Ativar"}
+                </Button>
+              )}
             </InlineStack>
           </Banner>
         )}
 
         {actionData?.success && actionData.action === "save" && (
-          <Banner tone="success" title="Configuração salva com sucesso!">
+          <Banner tone="success" title="Campanha de pares salva!">
             {actionData.warning && <p>{actionData.warning}</p>}
           </Banner>
         )}
@@ -939,86 +1074,176 @@ export default function Descontos() {
 
         <Layout>
           <Layout.Section>
-            <Card>
-              <BlockStack gap="400">
-                <Text as="h2" variant="headingMd">
-                  Coleções elegíveis
-                </Text>
-                <Text as="p" tone="subdued">
-                  Selecione uma ou mais coleções. Itens de qualquer uma delas
-                  contam juntos para formar os pares.
-                </Text>
-
-                {collections.length > 0 && (
-                  <BlockStack gap="200">
-                    {collections.map((c) => (
-                      <Box
-                        key={c.id}
-                        padding="300"
-                        borderWidth="025"
-                        borderColor="border"
-                        borderRadius="200"
-                      >
-                        <InlineStack gap="400" blockAlign="center" align="space-between">
-                          <InlineStack gap="300" blockAlign="center">
-                            {c.image && (
-                              <Thumbnail source={c.image} alt={c.title} size="small" />
-                            )}
-                            <Text as="span" variant="bodyMd">
-                              {c.title}
-                            </Text>
-                          </InlineStack>
+            <BlockStack gap="400">
+              {groups.map((g, index) => {
+                const pct = parseInt(g.percentage, 10);
+                return (
+                  <Card key={g.id}>
+                    <BlockStack gap="400">
+                      <InlineStack align="space-between" blockAlign="center" gap="200">
+                        <InlineStack gap="200" blockAlign="center">
+                          <Text as="h3" variant="headingMd">
+                            {index + 1}. {g.name.trim() || `Grupo ${index + 1}`}
+                          </Text>
+                          {pct > 0 && pct <= 100 && (
+                            <Badge tone={g.enabled ? "success" : undefined}>
+                              {`${pct}% OFF na 2ª peça`}
+                            </Badge>
+                          )}
+                          {!g.enabled && <Badge>Desligado</Badge>}
+                        </InlineStack>
+                        <InlineStack gap="200">
                           <Button
+                            size="slim"
+                            disabled={index === 0}
+                            onClick={() => moveGroup(index, -1)}
+                            accessibilityLabel="Subir grupo"
+                          >
+                            ↑
+                          </Button>
+                          <Button
+                            size="slim"
+                            disabled={index === groups.length - 1}
+                            onClick={() => moveGroup(index, 1)}
+                            accessibilityLabel="Descer grupo"
+                          >
+                            ↓
+                          </Button>
+                          <Button
+                            size="slim"
                             variant="plain"
                             tone="critical"
-                            onClick={() => handleRemoveCollection(c.id)}
+                            onClick={() => removeGroup(index)}
                           >
                             Remover
                           </Button>
                         </InlineStack>
-                      </Box>
-                    ))}
-                  </BlockStack>
-                )}
+                      </InlineStack>
 
-                <Button onClick={handlePickCollections}>
-                  {collections.length > 0
-                    ? "Editar coleções"
-                    : "Selecionar coleções"}
+                      <InlineGrid columns={{ xs: 1, sm: 2 }} gap="400">
+                        <TextField
+                          label="Nome do grupo"
+                          value={g.name}
+                          onChange={(v) => updateGroup(index, { name: v })}
+                          autoComplete="off"
+                          placeholder="ex.: Calças"
+                          helpText="Só para identificar aqui. O cliente vê apenas a %."
+                        />
+                        <TextField
+                          label="Desconto na 2ª peça (%)"
+                          type="number"
+                          value={g.percentage}
+                          onChange={(v) => updateGroup(index, { percentage: v })}
+                          suffix="%"
+                          autoComplete="off"
+                          min={1}
+                          max={100}
+                          helpText='Em cada par, a peça mais barata recebe essa %. Ex.: 40 = "40% OFF na 2ª peça".'
+                        />
+                      </InlineGrid>
+
+                      {g.legacyBoth && (
+                        <Banner tone="warning" title="Este grupo está na regra antiga">
+                          <p>
+                            Hoje ele dá {g.percentage}% nas DUAS peças do par. Ao salvar, a %
+                            passa a valer só na 2ª peça (a mais barata do par). Para o mesmo
+                            efeito com peças de preço igual, use o dobro (ex.: 20% nas duas
+                            = 40% na 2ª peça).
+                          </p>
+                        </Banner>
+                      )}
+
+                      <BlockStack gap="200">
+                        <Text as="p" variant="bodyMd" fontWeight="semibold">
+                          Coleções do grupo
+                        </Text>
+                        {g.collections.length > 0 ? (
+                          <InlineStack gap="200">
+                            {g.collections.map((c) => (
+                              <Tag
+                                key={c.id}
+                                onRemove={() =>
+                                  updateGroup(index, {
+                                    collections: g.collections.filter((x) => x.id !== c.id),
+                                  })
+                                }
+                              >
+                                {c.title}
+                              </Tag>
+                            ))}
+                          </InlineStack>
+                        ) : (
+                          <Text as="p" tone="subdued">
+                            Nenhuma coleção selecionada.
+                          </Text>
+                        )}
+                        <InlineStack>
+                          <Button onClick={() => pickGroupCollections(index)}>
+                            {g.collections.length > 0 ? "Editar coleções" : "Selecionar coleções"}
+                          </Button>
+                        </InlineStack>
+                      </BlockStack>
+
+                      <TextField
+                        label="Tags de pedido (opcional)"
+                        value={g.orderTags}
+                        onChange={(v) => updateGroup(index, { orderTags: v })}
+                        autoComplete="off"
+                        placeholder="ex.: pares-calca"
+                        helpText="Separe por vírgula. Pedidos que formaram par neste grupo recebem estas tags."
+                      />
+
+                      <Checkbox
+                        label="Grupo ligado"
+                        checked={g.enabled}
+                        onChange={(v) => updateGroup(index, { enabled: v })}
+                      />
+                    </BlockStack>
+                  </Card>
+                );
+              })}
+
+              <InlineStack>
+                <Button onClick={addGroup} disabled={groups.length >= MAX_GROUPS}>
+                  {groups.length >= MAX_GROUPS
+                    ? `Limite de ${MAX_GROUPS} grupos`
+                    : "Adicionar grupo"}
                 </Button>
+              </InlineStack>
 
-                <Divider />
-
-                <Text as="h2" variant="headingMd">
-                  Porcentagem de desconto
-                </Text>
-                <TextField
-                  label="Desconto por par (%)"
-                  type="number"
-                  value={percentage}
-                  onChange={setPercentage}
-                  suffix="%"
-                  autoComplete="off"
-                  min={1}
-                  max={100}
-                  helpText="Aplicado às unidades que formam pares completos. Padrão: 20%."
-                />
-
-                <Divider />
-
-                <Text as="h2" variant="headingMd">
-                  Tags de pedido (opcional)
-                </Text>
-                <TextField
-                  label="Tags"
-                  value={tagsInput}
-                  onChange={setTagsInput}
-                  autoComplete="off"
-                  placeholder="ex.: promo-pares, black-friday"
-                  helpText="Separe por vírgula. Pedidos elegíveis a esta promo recebem estas tags. Deixe em branco para não rastrear."
-                />
-              </BlockStack>
-            </Card>
+              <Card>
+                <BlockStack gap="400">
+                  <Text as="h3" variant="headingMd">
+                    Período da campanha
+                  </Text>
+                  <InlineGrid columns={{ xs: 1, sm: 2 }} gap="400">
+                    <DateTimeField
+                      label="Início"
+                      value={pairStart}
+                      onChange={setPairStart}
+                      timeZone={shopTimeZone}
+                      placeholder="Agora"
+                      helpText="Deixe em branco para começar agora."
+                    />
+                    <DateTimeField
+                      label="Fim"
+                      value={pairEnd}
+                      onChange={setPairEnd}
+                      timeZone={shopTimeZone}
+                      defaultTime={{ hour: 23, minute: 59 }}
+                      placeholder="Sem data de fim"
+                      error={pairEndError}
+                      helpText="A Shopify encerra a campanha sozinha nesse horário. Em branco = sem fim."
+                    />
+                  </InlineGrid>
+                  <Checkbox
+                    label="Ativar campanha ao salvar"
+                    checked={pairsEnabled}
+                    onChange={setPairsEnabled}
+                  />
+                </BlockStack>
+              </Card>
+            </BlockStack>
           </Layout.Section>
 
           <Layout.Section variant="oneThird">
@@ -1028,19 +1253,28 @@ export default function Descontos() {
                   Como funciona
                 </Text>
                 <Text as="p" variant="bodySm">
-                  1. Escolha as coleções participantes.
+                  1. Crie um grupo para cada campanha (ex.: Camisas UV50 — 40% na 2ª peça).
                 </Text>
                 <Text as="p" variant="bodySm">
-                  2. Defina a porcentagem de desconto.
+                  2. Escolha as coleções e a % da 2ª peça de cada grupo.
                 </Text>
                 <Text as="p" variant="bodySm">
-                  3. Salve e ative a campanha.
+                  3. Defina o período e salve.
                 </Text>
                 <Divider />
                 <Text as="p" variant="bodySm" tone="subdued">
-                  A cada 2 itens elegíveis (mesma ou coleções diferentes), o
-                  desconto é aplicado. Em quantidade ímpar, a unidade de menor
-                  preço fica sem desconto.
+                  As peças do MESMO grupo formam pares, da mais cara para a mais
+                  barata; em cada par, a mais barata recebe a % (ex.: 40% OFF na 2ª
+                  peça). Peças de grupos diferentes não formam par. Em quantidade
+                  ímpar, a peça mais barata fica sem desconto (3 peças = 1 com
+                  desconto).
+                </Text>
+                <Text as="p" variant="bodySm" tone="subdued">
+                  Produto que está em mais de um grupo conta no de maior %. No
+                  empate, vale o grupo mais acima da lista.
+                </Text>
+                <Text as="p" variant="bodySm" tone="subdued">
+                  Até {MAX_GROUPS} grupos e 100 coleções por grupo.
                 </Text>
                 {hasDiscount && (
                   <InlineStack gap="200">
@@ -1057,6 +1291,11 @@ export default function Descontos() {
           </Layout.Section>
         </Layout>
 
+        {pairsValidation.error && groups.length > 0 && (
+          <Text as="p" tone="critical" alignment="end">
+            {pairsValidation.error}
+          </Text>
+        )}
         <InlineStack align="end">
           <Button
             variant="primary"
@@ -1064,7 +1303,7 @@ export default function Descontos() {
             loading={isSubmitting && navigation.formData?.get("intent") === "save"}
             disabled={!canSave}
           >
-            Salvar configuração
+            Salvar campanha de pares
           </Button>
         </InlineStack>
 
@@ -1306,40 +1545,66 @@ export default function Descontos() {
 
         {hasShipping && shippingConfig && (
           <Banner
-            tone={shippingConfig.enabled ? "success" : "warning"}
+            tone={
+              shippingPhase === "live"
+                ? "success"
+                : shippingPhase === "expired"
+                  ? "critical"
+                  : shippingPhase === "scheduled"
+                    ? "info"
+                    : "warning"
+            }
             title={
-              shippingConfig.enabled
-                ? "Frete grátis ativo"
-                : "Frete grátis desativado"
+              {
+                live: "Frete grátis ativo",
+                scheduled: "Frete grátis agendado",
+                expired: "Campanha de frete encerrada",
+                off: "Frete grátis desativado",
+              }[shippingPhase]
             }
           >
             <InlineStack gap="300" blockAlign="center">
               <Text as="p">
-                {shippingConfig.enabled
-                  ? `Frete grátis na opção mais barata para ${
-                      (shippingConfig.collections || []).length
-                    } coleção(ões)${
-                      shippingConfig.minSubtotal > 0
-                        ? ` ou acima de R$ ${Number(
-                            shippingConfig.minSubtotal
-                          ).toLocaleString("pt-BR", {
-                            minimumFractionDigits: 2,
-                          })}`
-                        : ""
-                    }.`
-                  : "A campanha está salva mas não está zerando o frete."}
+                {shippingPhase === "expired"
+                  ? `Encerrou em ${formatInTz(
+                      shippingEndsAt,
+                      shopTimeZone
+                    )} e não está mais zerando o frete. Para reabrir, escolha uma nova data de fim e salve.`
+                  : shippingPhase === "off"
+                    ? "A campanha está salva mas não está zerando o frete."
+                    : `${
+                        shippingPhase === "scheduled"
+                          ? `Começa em ${formatInTz(shippingStartsAt, shopTimeZone)}: `
+                          : ""
+                      }Frete grátis na opção mais barata para ${
+                        (shippingConfig.collections || []).length
+                      } coleção(ões)${
+                        shippingConfig.minSubtotal > 0
+                          ? ` ou acima de R$ ${Number(
+                              shippingConfig.minSubtotal
+                            ).toLocaleString("pt-BR", {
+                              minimumFractionDigits: 2,
+                            })}`
+                          : ""
+                      }${
+                        shippingEndsAt
+                          ? `, até ${formatInTz(shippingEndsAt, shopTimeZone)}`
+                          : ""
+                      }.`}
               </Text>
-              <Button
-                variant={shippingConfig.enabled ? "plain" : "primary"}
-                tone={shippingConfig.enabled ? "critical" : undefined}
-                onClick={handleToggleShipping}
-                loading={
-                  isSubmitting &&
-                  navigation.formData?.get("intent") === "toggle-shipping"
-                }
-              >
-                {shippingConfig.enabled ? "Desativar" : "Ativar"}
-              </Button>
+              {shippingPhase !== "expired" && (
+                <Button
+                  variant={shippingConfig.enabled ? "plain" : "primary"}
+                  tone={shippingConfig.enabled ? "critical" : undefined}
+                  onClick={handleToggleShipping}
+                  loading={
+                    isSubmitting &&
+                    navigation.formData?.get("intent") === "toggle-shipping"
+                  }
+                >
+                  {shippingConfig.enabled ? "Desativar" : "Ativar"}
+                </Button>
+              )}
             </InlineStack>
           </Banner>
         )}
@@ -1418,24 +1683,26 @@ export default function Descontos() {
                 <Text as="h3" variant="headingMd">
                   Período da campanha
                 </Text>
-                <InlineStack gap="400">
-                  <TextField
+                <InlineGrid columns={{ xs: 1, sm: 2 }} gap="400">
+                  <DateTimeField
                     label="Início"
-                    type="datetime-local"
                     value={shipStart}
                     onChange={setShipStart}
-                    autoComplete="off"
+                    timeZone={shopTimeZone}
+                    placeholder="Agora"
                     helpText="Deixe em branco para começar agora."
                   />
-                  <TextField
+                  <DateTimeField
                     label="Fim"
-                    type="datetime-local"
                     value={shipEnd}
                     onChange={setShipEnd}
-                    autoComplete="off"
-                    helpText="Ex.: hoje 23:59 (a Shopify encerra sozinha)."
+                    timeZone={shopTimeZone}
+                    defaultTime={{ hour: 23, minute: 59 }}
+                    placeholder="Sem data de fim"
+                    error={shipEndError}
+                    helpText="A Shopify encerra a campanha sozinha nesse horário. Em branco = sem fim."
                   />
-                </InlineStack>
+                </InlineGrid>
 
                 <Checkbox
                   label="Ativar campanha ao salvar"
@@ -1454,7 +1721,7 @@ export default function Descontos() {
                   onChange={setShipTagsInput}
                   autoComplete="off"
                   placeholder="ex.: frete-gratis-promo"
-                  helpText="Separe por vírgula. Pedidos elegíveis a esta promo recebem estas tags. Deixe em branco para não rastrear."
+                  helpText="Separe por vírgula. Pedidos em que o frete grátis desta campanha foi aplicado recebem estas tags. Deixe em branco para não rastrear."
                 />
 
                 <InlineStack align="end">
@@ -1507,7 +1774,7 @@ export default function Descontos() {
                     </InlineStack>
                     {shippingEndsAt && (
                       <Text as="span" variant="bodySm" tone="subdued">
-                        Encerra: {new Date(shippingEndsAt).toLocaleString("pt-BR")}
+                        Encerra: {formatInTz(shippingEndsAt, shopTimeZone)}
                       </Text>
                     )}
                   </BlockStack>

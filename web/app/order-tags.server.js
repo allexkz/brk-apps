@@ -10,9 +10,13 @@
 //   - sem campanha ativa → nenhuma consulta de coleções;
 //   - com campanha ativa → pergunta só "o produto está nesta coleção?" (inCollection) em vez
 //     de baixar até 250 coleções por produto.
-// A lógica de elegibilidade (unidades por coleção e gatilhos) é a mesma.
+// Pares e progressivo: tag por elegibilidade (unidades por coleção e gatilhos).
+// Frete grátis: tag só quando o desconto do app ENTROU no pedido, identificado pela mensagem
+// da function (SHIPPING_DISCOUNT_MESSAGE) em `discount_applications`. Não depende de coleção
+// nem de valor mínimo, nem marca pedido que levou outro frete grátis (ex.: desconto nativo).
 
 import { listMetaobjectBundles } from "./bundles-store.server.js";
+import { activeGroups, assignGroup, pairsGroupsCollectionIds, PAIRS_GROUPS_MODE } from "./pairs-groups.js";
 
 export const BUNDLES_NS = "brk_bundles";
 export const BUNDLES_KEY = "config";
@@ -25,6 +29,16 @@ export const CAMPAIGN_KIND_BY_TITLE = {
   "Desconto Progressivo por Coleção": "progressive",
   "Frete Grátis por Coleção": "shipping",
 };
+
+// Mensagem do frete grátis na function descontos-personalizados
+// (cart_delivery_options_discounts_generate_run.rs/.js). A Shopify grava essa mensagem como
+// `title` da aplicação de desconto do pedido. Alterar aqui e na function juntos.
+export const SHIPPING_DISCOUNT_MESSAGE = "FRETE GRÁTIS - BRK";
+
+// O frete grátis do app foi aplicado neste pedido?
+export function orderHasAppShippingDiscount(order) {
+  return (order?.discount_applications || []).some((a) => a?.title === SHIPPING_DISCOUNT_MESSAGE);
+}
 
 function toCents(v) {
   return Math.round(Number(v || 0) * 100);
@@ -143,7 +157,11 @@ export function campaignsFromNodes(nodes) {
     }
     if (cfg.enabled !== true) continue; // desativada na tela Descontos
     const tags = Array.isArray(cfg.orderTags) ? cfg.orderTags.filter(Boolean) : [];
-    if (tags.length === 0) continue;
+    // Pares por grupos: as tags ficam em cada grupo (ver pairsGroupsTags).
+    const groupTags = kind === "pairs" && cfg.mode === PAIRS_GROUPS_MODE
+      ? activeGroups(cfg).flatMap((g) => g.orderTags)
+      : [];
+    if (tags.length === 0 && groupTags.length === 0) continue;
     out.push({ kind, config: cfg, tags });
   }
   return out;
@@ -210,9 +228,38 @@ export function thresholdFor(kind, config) {
   return 1; // shipping
 }
 
+// Pares por grupos: cada item conta só para o grupo de MAIOR % que o contém (a mesma
+// regra da function). Grupo com 2+ unidades formou par → recebe as tags dele.
+export function pairsGroupsTags(order, config, prodColls) {
+  const groups = activeGroups(config);
+  const units = groups.map(() => 0);
+  for (const li of order.line_items || []) {
+    if (li.product_id == null) continue;
+    const colls = prodColls.get(`gid://shopify/Product/${li.product_id}`);
+    if (!colls) continue;
+    const g = assignGroup(colls, groups);
+    if (g >= 0) units[g] += Number(li.quantity || 0);
+  }
+  const tags = [];
+  groups.forEach((grp, i) => {
+    if (units[i] >= 2) tags.push(...grp.orderTags);
+  });
+  return tags;
+}
+
 export function tagsForCampaigns(order, campaigns, prodColls) {
   const tags = new Set();
   for (const camp of campaigns) {
+    if (camp.kind === "pairs" && camp.config.mode === PAIRS_GROUPS_MODE) {
+      const groupTags = pairsGroupsTags(order, camp.config, prodColls);
+      for (const t of groupTags) tags.add(t);
+      if (groupTags.length) for (const t of camp.tags) tags.add(t);
+      continue;
+    }
+    if (camp.kind === "shipping") {
+      if (orderHasAppShippingDiscount(order)) for (const t of camp.tags) tags.add(t);
+      continue;
+    }
     const units = eligibleUnits(order, camp.config.collectionIds, prodColls);
     if (units >= thresholdFor(camp.kind, camp.config)) for (const t of camp.tags) tags.add(t);
   }
@@ -226,7 +273,12 @@ export async function collectDiscountTags(admin, order) {
   const productGids = [
     ...new Set((order.line_items || []).filter((li) => li.product_id != null).map((li) => `gid://shopify/Product/${li.product_id}`)),
   ];
-  const collectionGids = campaigns.flatMap((c) => c.config.collectionIds || []);
+  // Frete não usa coleções (decide pelo desconto aplicado): fica fora da consulta.
+  const collectionGids = campaigns
+    .filter((c) => c.kind !== "shipping")
+    .flatMap((c) =>
+      c.config.mode === PAIRS_GROUPS_MODE ? pairsGroupsCollectionIds(c.config) : c.config.collectionIds || []
+    );
   const prodColls = await loadCampaignMembership(admin, productGids, collectionGids);
   return tagsForCampaigns(order, campaigns, prodColls);
 }

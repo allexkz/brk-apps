@@ -29,6 +29,12 @@ const MODULES = [
       "Add-ons de upsell, cross-sell e brinde na página de produto, com o desconto aplicado no checkout.",
   },
   {
+    title: "Upsell no carrinho",
+    url: "/app/upsell",
+    description:
+      "Campanhas de upsell no minicart e na página do carrinho, com desconto no checkout e vendas geradas por campanha.",
+  },
+  {
     title: "Descontos",
     url: "/app/descontos",
     description:

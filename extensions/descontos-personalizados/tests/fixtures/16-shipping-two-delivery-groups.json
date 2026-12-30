@@ -1,0 +1,59 @@
+{
+  "payload": {
+    "export": "cart-delivery-options-discounts-generate-run",
+    "target": "cart.delivery-options.discounts.generate.run",
+    "input": {
+      "enteredDiscountCodes": [],
+      "cart": {
+        "deliveryGroups": [
+          {
+            "deliveryOptions": [
+              { "handle": "pac", "title": "Correios PAC", "cost": { "amount": "9.9" } },
+              { "handle": "sedex", "title": "Correios Sedex", "cost": { "amount": "114.18" } }
+            ]
+          },
+          {
+            "deliveryOptions": [
+              { "handle": "frete", "title": "Frete", "cost": { "amount": "0.0" } }
+            ]
+          }
+        ],
+        "lines": [
+          {
+            "cost": { "totalAmount": { "amount": "139.9" } },
+            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true } }
+          },
+          {
+            "cost": { "totalAmount": { "amount": "29.9" } },
+            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": false } }
+          }
+        ]
+      },
+      "discount": {
+        "discountClasses": ["SHIPPING"],
+        "metafield": {
+          "jsonValue": { "enabled": true, "collectionIds": ["gid://shopify/Collection/1"], "minSubtotal": 0 }
+        }
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "deliveryDiscountsAdd": {
+            "selectionStrategy": "ALL",
+            "candidates": [
+              {
+                "message": "FRETE GRÁTIS - BRK",
+                "targets": [
+                  { "deliveryOption": { "handle": "pac" } },
+                  { "deliveryOption": { "handle": "frete" } }
+                ],
+                "value": { "percentage": { "value": 100 } }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

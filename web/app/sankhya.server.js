@@ -277,6 +277,64 @@ function matchItem(items, garment) {
   );
 }
 
+// SKU de kit: a variante de um produto "Kit" (ex.: "Kit Camisas UV50 Casal …") usa como
+// SKU os SKUs das peças unidos por "_" (ex.: "ADV208G2_ADV208BLG1"). Quando a
+// personalização é adicionada no kit, a property "Produto" do PE1198 recebe esse SKU
+// composto, mas no pedido (Shopify e Sankhya) o kit chega desmembrado nas peças.
+// Retorna as peças (["ADV208G2", "ADV208BLG1"]) ou null se o SKU não for composto.
+export function splitKitSku(sku) {
+  const parts = String(sku ?? "").split("_").map((s) => s.trim()).filter(Boolean);
+  return parts.length > 1 ? parts : null;
+}
+
+// Associa cada personalização a um item da nota. Personalizações com SKU de kit só são
+// distribuídas automaticamente entre as peças quando são idênticas (mesmo texto) e o
+// total é múltiplo do número de peças: nesse caso qualquer ordem produz o mesmo
+// resultado. A ordem das linhas PE1198 no pedido não indica a peça (ex.: pedido 4356,
+// casal com nomes diferentes), então personalizações diferentes no mesmo kit vão para
+// conferência manual.
+// Retorna { assigned: [{ item, perso }], notFound: [sku], errors: [msg] }.
+function assignPersos(items, persos) {
+  const assigned = [];
+  const notFound = [];
+  const errors = [];
+  const kits = new Map(); // sku composto -> [perso]
+  for (const p of persos) {
+    const sku = String(p.sku).trim();
+    const item = matchItem(items, sku);
+    if (item) { assigned.push({ item, perso: p }); continue; }
+    if (splitKitSku(sku)) {
+      if (!kits.has(sku)) kits.set(sku, []);
+      kits.get(sku).push(p);
+      continue;
+    }
+    notFound.push(sku);
+  }
+  for (const [sku, list] of kits) {
+    const parts = splitKitSku(sku);
+    const partItems = parts.map((part) => matchItem(items, part));
+    const missing = parts.filter((_, i) => !partItems[i]);
+    if (missing.length) {
+      notFound.push(`${missing.join(", ")} (do kit ${sku})`);
+      continue;
+    }
+    if (list.length % parts.length !== 0) {
+      errors.push(
+        `Kit ${sku}: ${list.length} personalização(ões) para ${parts.length} peças; conferir manualmente qual peça recebe cada uma.`
+      );
+      continue;
+    }
+    if (new Set(list.map(persoText)).size > 1) {
+      errors.push(
+        `Kit ${sku}: personalizações diferentes para as peças ${parts.join(", ")}; conferir manualmente qual peça recebe cada uma.`
+      );
+      continue;
+    }
+    list.forEach((p, i) => assigned.push({ item: partItems[i % parts.length], perso: p }));
+  }
+  return { assigned, notFound, errors };
+}
+
 // Texto gravado no campo do item, no formato acordado com a Formatação.
 function persoText(p) {
   return `NOME: ${p.nome || ""} | LOCAL: ${p.local || ""} | POSIÇÃO: ${p.posicao || ""}`;
@@ -284,8 +342,9 @@ function persoText(p) {
 
 // Envia as personalizações de vários pedidos ao Sankhya. Cada pedido é atômico: se
 // QUALQUER personalização não casar com um item da nota, NADA daquele pedido é gravado
-// (retorna erro "Produtos não encontrados no Sankhya: …" para conferência manual). Os
-// demais pedidos do lote seguem normalmente.
+// (retorna erro "Produtos não encontrados no Sankhya: …" para conferência manual). SKU
+// de kit ("A_B") é distribuído entre as peças (ver assignPersos). Os demais pedidos do
+// lote seguem normalmente.
 //
 // `orders`: [{ legacyId, name, nunota, personalizations: [{ sku, tipo, nome, local, posicao }] }]
 // Retorna: [{ legacyId, name, nunota, ok, written, error }]
@@ -303,16 +362,17 @@ export async function sendPersonalizationsToSankhya(env, kv, orders) {
 
       // Casa cada personalização com um item; agrupa por SEQUENCIA (uma peça pode ter
       // mais de uma personalização → concatenamos as linhas no mesmo campo).
-      const byItem = new Map(); // sequencia -> { item, texts: [] }
-      const notFound = [];
-      for (const p of persos) {
-        const item = matchItem(items, p.sku);
-        if (!item) { notFound.push(String(p.sku).trim()); continue; }
-        if (!byItem.has(item.sequencia)) byItem.set(item.sequencia, { item, texts: [] });
-        byItem.get(item.sequencia).texts.push(persoText(p));
+      const { assigned, notFound, errors } = assignPersos(items, persos);
+      if (notFound.length || errors.length) {
+        const msgs = [];
+        if (notFound.length) msgs.push(`Produtos não encontrados no Sankhya: ${[...new Set(notFound)].join(", ")}`);
+        msgs.push(...errors);
+        throw new Error(msgs.join(" | "));
       }
-      if (notFound.length) {
-        throw new Error(`Produtos não encontrados no Sankhya: ${[...new Set(notFound)].join(", ")}`);
+      const byItem = new Map(); // sequencia -> { item, texts: [] }
+      for (const { item, perso } of assigned) {
+        if (!byItem.has(item.sequencia)) byItem.set(item.sequencia, { item, texts: [] });
+        byItem.get(item.sequencia).texts.push(persoText(perso));
       }
 
       const records = [...byItem.values()].map(({ item, texts }) => ({

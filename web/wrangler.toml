@@ -24,6 +24,8 @@ id = "9702058e0ee54a27b3de4ff2e0c275f2"
 
 # BRK Bundles — D1 para o tracking de vendas de bundle.
 # Migração (remoto): wrangler d1 execute BUNDLES_DB --remote --file=./migrations/0001_bundle_sales.sql
+# BRK Upsell usa o mesmo banco (tabela upsell_sales):
+#   wrangler d1 execute BUNDLES_DB --remote --file=./migrations/0002_upsell_sales.sql
 [[d1_databases]]
 binding = "BUNDLES_DB"
 database_name = "brk-bundles-fishing"
