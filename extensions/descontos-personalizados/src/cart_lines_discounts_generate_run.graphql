@@ -1,4 +1,12 @@
-query CartInput($collectionIds: [ID!]) {
+query CartInput(
+  $collectionIds: [ID!]
+  $g0: [ID!]! = []
+  $g1: [ID!]! = []
+  $g2: [ID!]! = []
+  $g3: [ID!]! = []
+  $g4: [ID!]! = []
+  $g5: [ID!]! = []
+) {
   cart {
     lines {
       id
@@ -13,6 +21,12 @@ query CartInput($collectionIds: [ID!]) {
         ... on ProductVariant {
           product {
             inAnyCollection(ids: $collectionIds)
+            g0: inAnyCollection(ids: $g0)
+            g1: inAnyCollection(ids: $g1)
+            g2: inAnyCollection(ids: $g2)
+            g3: inAnyCollection(ids: $g3)
+            g4: inAnyCollection(ids: $g4)
+            g5: inAnyCollection(ids: $g5)
           }
         }
       }

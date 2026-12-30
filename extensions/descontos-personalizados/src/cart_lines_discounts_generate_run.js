@@ -45,6 +45,9 @@ export function cartLinesDiscountsGenerateRun(input) {
   if (config.mode === 'progressive') {
     return runProgressive(cart, config);
   }
+  if (config.mode === 'pairs-groups') {
+    return runPairGroups(cart, config);
+  }
 
   const percentage =
     typeof config.percentage === 'number' ? config.percentage : 20;
@@ -116,6 +119,170 @@ export function cartLinesDiscountsGenerateRun(input) {
       },
     ],
   };
+}
+
+/** Quantidade de aliases g0..g5 no input query (limite de custo da query: 30). */
+const MAX_GROUPS = 6;
+
+/**
+ * Pares por GRUPOS de coleções: cada grupo tem suas coleções e sua %, e os pares
+ * se formam só DENTRO de cada grupo (1 calça + 1 boné não formam par).
+ *
+ * Um produto que está em mais de um grupo entra no de MAIOR % (empate: o primeiro
+ * da lista). Em cada grupo vale a mesma regra dos pares: floor(Q/2)*2 unidades com
+ * desconto e, na sobra ímpar, a unidade de menor preço unitário fica de fora.
+ *
+ * Configuração (metafield "$app:descontos-personalizados/config", JSON):
+ *   { "enabled": true, "mode": "pairs-groups",
+ *     "g0": ["gid://shopify/Collection/1"], "g1": ["gid://shopify/Collection/2"],
+ *     "groups": [ { "id": "a1", "percentage": 15, "enabled": true, "orderTags": [] },
+ *                 { "id": "b2", "percentage": 20, "enabled": true, "orderTags": [] } ] }
+ * A posição do grupo na lista é o slot N: as coleções dele ficam na chave `gN`, que
+ * vira a variável $gN do input query (alias `gN: inAnyCollection(ids: $gN)`).
+ *
+ * @param {RunInput["cart"]} cart
+ * @param {*} config
+ * @returns {CartLinesDiscountsGenerateRunResult}
+ */
+function runPairGroups(cart, config) {
+  const groups = (Array.isArray(config.groups) ? config.groups : [])
+    .slice(0, MAX_GROUPS)
+    .map((g, slot) => ({ g, slot }))
+    .filter(
+      ({ g }) =>
+        g &&
+        typeof g === 'object' &&
+        !Array.isArray(g) &&
+        g.enabled !== false &&
+        typeof g.percentage === 'number' &&
+        g.percentage > 0,
+    )
+    .map(({ g, slot }) => ({
+      slot,
+      percentage: Math.min(g.percentage, 100),
+      // "second": a % vai só na peça mais barata de cada par. Sem isso (grupos salvos
+      // antes dessa opção), a % vai nas duas peças.
+      second: g.applyTo === 'second',
+    }));
+  if (groups.length === 0) {
+    return EMPTY;
+  }
+
+  // Cada linha vai para o grupo de MAIOR % entre os que a contêm (empate: o primeiro).
+  const buckets = groups.map(() => []);
+  for (const line of cart.lines) {
+    if (line.merchandise.__typename !== 'ProductVariant') continue;
+    const product = line.merchandise.product;
+    let best = -1;
+    groups.forEach((grp, i) => {
+      if (
+        product?.[`g${grp.slot}`] === true &&
+        (best < 0 || grp.percentage > groups[best].percentage)
+      ) {
+        best = i;
+      }
+    });
+    if (best >= 0) buckets[best].push(line);
+  }
+
+  const candidates = [];
+  groups.forEach((grp, i) => {
+    const targets = grp.second
+      ? secondItemTargets(buckets[i])
+      : pairTargets(buckets[i]);
+    if (targets.length > 0) {
+      candidates.push({
+        message: grp.second
+          ? `${grp.percentage}% OFF na 2ª peça`
+          : `${grp.percentage}% OFF`,
+        targets,
+        value: { percentage: { value: grp.percentage } },
+      });
+    }
+  });
+  if (candidates.length === 0) {
+    return EMPTY;
+  }
+
+  return {
+    operations: [
+      {
+        productDiscountsAdd: {
+          selectionStrategy: ProductDiscountSelectionStrategy.All,
+          candidates,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * "X% na 2ª peça": unidades ordenadas da mais cara para a mais barata (empate: ordem
+ * do carrinho) e pareadas em sequência (1ª+2ª, 3ª+4ª…); a mais barata de cada par
+ * (posições ímpares) recebe o desconto. Na sobra ímpar, a última (a mais barata) fica
+ * de fora. Contagem por linha sem expandir unidades: ímpares em [a, b) = b/2 - a/2.
+ * @param {RunInput["cart"]["lines"]} eligible
+ */
+function secondItemTargets(eligible) {
+  const totalQty = eligible.reduce((sum, line) => sum + line.quantity, 0);
+  const limit = Math.floor(totalQty / 2) * 2;
+  if (limit === 0) return [];
+
+  const unitPrice = (line) =>
+    parseFloat(line.cost.subtotalAmount.amount) / line.quantity;
+  const order = eligible
+    .map((line, i) => ({ i, price: unitPrice(line) }))
+    .sort((a, b) => b.price - a.price || a.i - b.i);
+
+  const discounted = eligible.map(() => 0);
+  let pos = 0;
+  for (const { i } of order) {
+    const end = Math.min(pos + eligible[i].quantity, limit);
+    if (end > pos) {
+      discounted[i] = Math.floor(end / 2) - Math.floor(pos / 2);
+    }
+    pos += eligible[i].quantity;
+  }
+
+  const targets = [];
+  eligible.forEach((line, i) => {
+    if (discounted[i] > 0) {
+      targets.push({ cartLine: { id: line.id, quantity: discounted[i] } });
+    }
+  });
+  return targets;
+}
+
+/**
+ * Targets dos pares de um conjunto de linhas (mesma regra do modo pares único).
+ * @param {RunInput["cart"]["lines"]} eligible
+ */
+function pairTargets(eligible) {
+  const totalQty = eligible.reduce((sum, line) => sum + line.quantity, 0);
+  const discountedUnits = Math.floor(totalQty / 2) * 2;
+  if (discountedUnits === 0) return [];
+
+  const lines = eligible.map((line) => ({
+    id: line.id,
+    quantity: line.quantity,
+    unitPrice: parseFloat(line.cost.subtotalAmount.amount) / line.quantity,
+  }));
+  const targetQty = lines.map((l) => l.quantity);
+  if (totalQty - discountedUnits === 1) {
+    let cheapest = 0;
+    lines.forEach((l, i) => {
+      if (l.unitPrice < lines[cheapest].unitPrice) cheapest = i;
+    });
+    targetQty[cheapest] -= 1;
+  }
+
+  const targets = [];
+  lines.forEach((l, i) => {
+    if (targetQty[i] > 0) {
+      targets.push({ cartLine: { id: l.id, quantity: targetQty[i] } });
+    }
+  });
+  return targets;
 }
 
 /**

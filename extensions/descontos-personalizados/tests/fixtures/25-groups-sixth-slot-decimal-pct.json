@@ -1,0 +1,127 @@
+{
+  "payload": {
+    "export": "cart-lines-discounts-generate-run",
+    "target": "cart.lines.discounts.generate.run",
+    "input": {
+      "cart": {
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/0",
+            "quantity": 2,
+            "cost": {
+              "subtotalAmount": {
+                "amount": "60.00"
+              }
+            },
+            "merchandise": {
+              "__typename": "ProductVariant",
+              "product": {
+                "inAnyCollection": false,
+                "g0": false,
+                "g1": false,
+                "g2": false,
+                "g3": false,
+                "g4": false,
+                "g5": true
+              }
+            }
+          }
+        ]
+      },
+      "discount": {
+        "discountClasses": [
+          "PRODUCT"
+        ],
+        "metafield": {
+          "jsonValue": {
+            "enabled": true,
+            "mode": "pairs-groups",
+            "g0": [
+              "gid://shopify/Collection/100"
+            ],
+            "g1": [
+              "gid://shopify/Collection/101"
+            ],
+            "g2": [
+              "gid://shopify/Collection/102"
+            ],
+            "g3": [
+              "gid://shopify/Collection/103"
+            ],
+            "g4": [
+              "gid://shopify/Collection/104"
+            ],
+            "g5": [
+              "gid://shopify/Collection/105"
+            ],
+            "groups": [
+              {
+                "id": "g0",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 5
+              },
+              {
+                "id": "g1",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 5
+              },
+              {
+                "id": "g2",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 5
+              },
+              {
+                "id": "g3",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 5
+              },
+              {
+                "id": "g4",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 5
+              },
+              {
+                "id": "g5",
+                "orderTags": [],
+                "enabled": true,
+                "percentage": 12.5
+              }
+            ]
+          }
+        }
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "productDiscountsAdd": {
+            "selectionStrategy": "ALL",
+            "candidates": [
+              {
+                "message": "12.5% OFF",
+                "targets": [
+                  {
+                    "cartLine": {
+                      "id": "gid://shopify/CartLine/0",
+                      "quantity": 2
+                    }
+                  }
+                ],
+                "value": {
+                  "percentage": {
+                    "value": 12.5
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

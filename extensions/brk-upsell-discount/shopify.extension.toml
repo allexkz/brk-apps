@@ -1,0 +1,33 @@
+api_version = "2026-04"
+
+# O `uid` é gerado automaticamente pela Shopify CLI no primeiro `shopify app dev`/`deploy`.
+
+[[extensions]]
+name = "BRK Upsell Desconto"
+handle = "brk-upsell-discount"
+uid = "55266061-961f-d0d5-87cf-d56d5342302b4d595044"
+type = "function"
+description = "Aplica o desconto da campanha de upsell (% ou valor fixo) no line item marcado com a property _brk_upsell"
+
+  [[extensions.targeting]]
+  target = "cart.lines.discounts.generate.run"
+  input_query = "src/cart_lines_discounts_generate_run.graphql"
+  # Variables do input query ($collectionIds, $tags, $mf0ns…) vêm das chaves de topo
+  # do metafield da discount, gravado pela rota admin app.upsell.$id.jsx.
+  input_variables = { namespace = "brk-upsell", key = "config" }
+  # JavaScript:
+  # export = "cart-lines-discounts-generate-run"
+  # Rust:
+  export = "cart_lines_discounts_generate_run"
+
+  # Rust (ver src/cart_lines_discounts_generate_run.rs). O JS continua em src/*.js
+  # como fallback: para voltar, comente as linhas Rust (inclusive `watch`) e
+  # descomente as JavaScript, aqui e no `export` acima.
+  [extensions.build]
+  # JavaScript:
+  # command = ""
+  # path = "dist/function.wasm"
+  # Rust:
+  command = "cargo build --target=wasm32-unknown-unknown --release"
+  path = "target/wasm32-unknown-unknown/release/brk-upsell-discount.wasm"
+  watch = ["src/**/*.rs"]

@@ -49,7 +49,9 @@ export function cartDeliveryOptionsDiscountsGenerateRun(input) {
           selectionStrategy: DeliveryDiscountSelectionStrategy.All,
           candidates: [
             {
-              message: "TROCA GRÁTIS",
+              // Mensagem única do frete de troca (distinta de "FRETE GRÁTIS - BRK", do
+              // descontos-personalizados): vira o título do desconto no pedido.
+              message: "FRETE GRÁTIS TROCA - BRK",
               targets,
               value: {
                 percentage: {

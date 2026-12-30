@@ -44,8 +44,12 @@ describe("BRK Bundles Discount — Integration Test", () => {
 
     shopifyCli(["app", "function", "build", "--path", functionName], appRootDir);
     const infoJson = shopifyCli(["app", "function", "info", "--json", "--path", functionName], appRootDir);
-    functionInfo = JSON.parse(infoJson.trim());
+    const rawInfo = JSON.parse(infoJson.trim());
+    functionInfo = rawInfo.function ?? rawInfo;
     ({ schemaPath, functionRunnerPath, wasmPath, targeting } = functionInfo);
+    if (!targeting && Array.isArray(functionInfo.targets)) {
+      targeting = Object.fromEntries(functionInfo.targets.map((t) => [t.target, t]));
+    }
     schema = await loadSchema(schemaPath);
   }, 120000);
 
@@ -58,6 +62,14 @@ describe("BRK Bundles Discount — Integration Test", () => {
   fixtureFiles.forEach((fixtureFile) => {
     test(`runs ${path.relative(fixturesDir, fixtureFile)}`, async () => {
       const fixture = await loadFixture(fixtureFile);
+      for (const line of fixture.input?.cart?.lines || []) {
+        const p = line?.merchandise?.product;
+        if (p) {
+          if (p.c0 === undefined) p.c0 = false;
+          if (p.c1 === undefined) p.c1 = false;
+          if (p.c2 === undefined) p.c2 = false;
+        }
+      }
       const targetInputQueryPath = targeting[fixture.target].inputQueryPath;
       const inputQueryAST = await loadInputQuery(targetInputQueryPath);
 

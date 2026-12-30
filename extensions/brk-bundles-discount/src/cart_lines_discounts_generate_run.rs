@@ -30,11 +30,12 @@ struct ItemCfg {
 struct Ids {
     product_ids: Vec<String>,
     collection_ids: Vec<String>,
+    collection_slot: Option<usize>,
     tags: Vec<String>,
 }
 
 struct Targets {
-    kind: String, // "products" | "collections" | "tags" | "fn" | outro (não validável → elegível)
+    kind: String, // "products" | "collections" | "collection_slot" | "tags" | "fn" | outro (não validável → elegível)
     ids: Ids,
 }
 
@@ -125,9 +126,10 @@ fn cart_lines_discounts_generate_run(
         }
     }
 
-    // v3: bundles por produto vindos do `fn` dos produtos do carrinho (lido 1x por produto).
+    // v3/v4: bundles por produto vindos do `fn` dos produtos do carrinho (lido 1x por produto).
     if let Some(cfg) = config {
-        if js_number(get(cfg, "v")) == 3.0 {
+        let v = js_number(get(cfg, "v"));
+        if v == 3.0 || v == 4.0 {
             add_product_bundles(&mut bundles, cfg, lines, &first_lines);
         }
     }
@@ -353,7 +355,10 @@ fn eligible_triggers<'a>(
     info: &mut Membership,
 ) -> (Vec<&'a str>, i64) {
     let t = cfg.targets.as_ref().filter(|t| {
-        matches!(t.kind.as_str(), "products" | "collections" | "tags" | "fn")
+        matches!(
+            t.kind.as_str(),
+            "products" | "collections" | "collection_slot" | "tags" | "fn"
+        )
     });
     let registered = bundle_triggers.get(bundle_id);
     let is_registered = |pid: &str| registered.map_or(false, |s| s.contains(pid));
@@ -392,12 +397,12 @@ fn eligible_triggers<'a>(
 struct Membership<'a> {
     lines: &'a [Line],
     product_line: &'a BTreeMap<&'a str, usize>,
-    cache: BTreeMap<&'a str, Option<(BTreeSet<&'a str>, BTreeSet<String>)>>,
+    cache: BTreeMap<&'a str, Option<(BTreeSet<&'a str>, BTreeSet<String>, [bool; 3])>>,
 }
 
 impl<'a> Membership<'a> {
-    /// (collections, tags em minúsculas) do produto, ou `None` se ele não está no carrinho.
-    fn of(&mut self, pid: &str) -> Option<&(BTreeSet<&'a str>, BTreeSet<String>)> {
+    /// (collections, tags em minúsculas, slots c0..c2) do produto, ou `None` se ele não está no carrinho.
+    fn of(&mut self, pid: &str) -> Option<&(BTreeSet<&'a str>, BTreeSet<String>, [bool; 3])> {
         if !self.cache.contains_key(pid) {
             let (&key, &li) = self.product_line.get_key_value(pid)?;
             let v = line_product(&self.lines[li]).map(|p| {
@@ -413,7 +418,8 @@ impl<'a> Membership<'a> {
                     .filter(|t| *t.has_tag())
                     .map(|t| t.tag().to_lowercase())
                     .collect();
-                (colls, tags)
+                let slots = [*p.c_0(), *p.c_1(), *p.c_2()];
+                (colls, tags, slots)
             });
             self.cache.insert(key, v);
         }
@@ -425,10 +431,15 @@ impl<'a> Membership<'a> {
 fn is_eligible(targets: &Targets, pid: &str, info: &mut Membership) -> bool {
     match targets.kind.as_str() {
         "products" | "fn" => targets.ids.product_ids.iter().any(|id| id == pid),
-        "collections" => info.of(pid).map_or(false, |(colls, _)| {
+        "collections" => info.of(pid).map_or(false, |(colls, _, _)| {
             targets.ids.collection_ids.iter().any(|id| colls.contains(id.as_str()))
         }),
-        "tags" => info.of(pid).map_or(false, |(_, tags)| {
+        "collection_slot" => targets.ids.collection_slot.map_or(false, |slot| {
+            info.of(pid)
+                .and_then(|(_, _, slots)| slots.get(slot).copied())
+                .unwrap_or(false)
+        }),
+        "tags" => info.of(pid).map_or(false, |(_, tags, _)| {
             targets
                 .ids
                 .tags
@@ -439,16 +450,21 @@ fn is_eligible(targets: &Targets, pid: &str, info: &mut Membership) -> bool {
     }
 }
 
-/// O produto está nas exclusões do bundle (produto / collection / tag)?
+/// O produto está nas exclusões do bundle (produto / collection / slot / tag)?
 fn is_excluded(exclude: Option<&Ids>, pid: &str, info: &mut Membership) -> bool {
     let Some(x) = exclude else { return false };
     if x.product_ids.iter().any(|id| id == pid) {
         return true;
     }
-    if x.collection_ids.is_empty() && x.tags.is_empty() {
+    if x.collection_ids.is_empty() && x.collection_slot.is_none() && x.tags.is_empty() {
         return false;
     }
-    let Some((colls, tags)) = info.of(pid) else { return false };
+    let Some((colls, tags, slots)) = info.of(pid) else { return false };
+    if let Some(slot) = x.collection_slot {
+        if slots.get(slot).copied().unwrap_or(false) {
+            return true;
+        }
+    }
     x.collection_ids.iter().any(|id| colls.contains(id.as_str()))
         || x.tags.iter().any(|t| tags.contains(&t.to_lowercase()))
 }
@@ -529,12 +545,23 @@ fn id_list(v: Option<&JsonValue>) -> Vec<String> {
     }
 }
 
-/// Exclusões compactas (`x: { p, c, g }`).
+/// Slot inteiro (`0..3`) de um campo JSON.
+fn slot_index(v: Option<&JsonValue>) -> Option<usize> {
+    let n = js_number(v);
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && (n as usize) < 3 {
+        Some(n as usize)
+    } else {
+        None
+    }
+}
+
+/// Exclusões compactas (`x: { p, c, cs, g }`).
 fn compact_exclude(x: Option<&JsonValue>) -> Option<Ids> {
     let x = x.filter(|v| js_truthy(v))?;
     Some(Ids {
         product_ids: id_list(get(x, "p")),
         collection_ids: id_list(get(x, "c")),
+        collection_slot: slot_index(get(x, "cs")),
         tags: id_list(get(x, "g")),
     })
 }
@@ -550,12 +577,12 @@ fn compact_item(it: &JsonValue, label: Option<String>) -> ItemCfg {
     }
 }
 
-/// Config da discount (formato antigo `bundles` ou compacto v2/v3) → bundles.
+/// Config da discount (formato antigo `bundles` ou compacto v2/v3/v4) → bundles.
 fn normalize_bundles(config: Option<&JsonValue>) -> BTreeMap<String, Bundle> {
     let mut out = BTreeMap::new();
     let Some(config) = config.filter(|c| js_truthy(c)) else { return out };
     let v = js_number(get(config, "v"));
-    if v != 2.0 && v != 3.0 {
+    if v != 2.0 && v != 3.0 && v != 4.0 {
         if let Some(JsonValue::Object(b)) = get(config, "bundles") {
             for (id, e) in b {
                 if let Some(bundle) = legacy_bundle(e) {
@@ -584,7 +611,14 @@ fn normalize_bundles(config: Option<&JsonValue>) -> BTreeMap<String, Bundle> {
             }
         }
         let targets = get(e, "t").and_then(|t| {
-            let kind = match js_string(get(t, "k")?)?.as_str() {
+            let k = js_string(get(t, "k")?)?;
+            if k == "cs" {
+                let slot = slot_index(get(t, "s"))?;
+                let mut ids = Ids::default();
+                ids.collection_slot = Some(slot);
+                return Some(Targets { kind: "collection_slot".to_string(), ids });
+            }
+            let kind = match k.as_str() {
                 "p" => "products",
                 "c" => "collections",
                 "g" => "tags",
@@ -643,12 +677,14 @@ fn legacy_bundle(e: &JsonValue) -> Option<Bundle> {
         ids: Ids {
             product_ids: id_list(get(t, "productIds")),
             collection_ids: id_list(get(t, "collectionIds")),
+            collection_slot: None,
             tags: id_list(get(t, "tags")),
         },
     });
     let exclude = get(e, "exclude").filter(|x| js_truthy(x)).map(|x| Ids {
         product_ids: id_list(get(x, "productIds")),
         collection_ids: id_list(get(x, "collectionIds")),
+        collection_slot: None,
         tags: id_list(get(x, "tags")),
     });
     Some(Bundle {
@@ -669,7 +705,13 @@ fn add_product_bundles(
     lines: &[Line],
     first_lines: &[usize],
 ) {
+    // Texto "3,7" (atual: lista de topo > 100 derruba a execução, ver JS) ou lista [3, 7] (antigo).
     let active: Vec<f64> = match get(config, "a") {
+        Some(JsonValue::String(s)) => s
+            .split(',')
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| p.trim().parse().unwrap_or(f64::NAN))
+            .collect(),
         Some(JsonValue::Array(a)) => a.iter().map(|v| js_number(Some(v))).collect(),
         _ => Vec::new(),
     };

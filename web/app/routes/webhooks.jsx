@@ -3,6 +3,8 @@ import { recordBundleSales } from "../bundles-db.server";
 import { loadSellers } from "../vendedores";
 import { buildPersoFromRestOrder, ingestPersoOrder, orderHasPersoLine } from "../personalizados.server";
 import { bundleAttribution, collectDiscountTags, tagsAddToOrder } from "../order-tags.server";
+import { orderHasUpsellLines, upsellRowsFromOrder } from "../upsell-shared";
+import { recordUpsellSales } from "../upsell.server";
 
 // Webhook orders/create. Cada etapa só faz trabalho quando o pedido precisa dela
 // (ver app/order-tags.server.js) — custo por pedido fixo e baixo:
@@ -42,6 +44,16 @@ export const action = async ({ request, context }) => {
       } catch (e) {
         // Não relança: um erro aqui não deve fazer o Shopify reentregar em loop.
         console.error("[webhooks ORDERS_CREATE]", e?.message, e?.stack);
+      }
+
+      // Upsell do carrinho: vendas das linhas `_brk_upsell` (D1). Sem chamada à Shopify;
+      // só roda se o pedido tem alguma linha do upsell.
+      try {
+        if (orderHasUpsellLines(payload)) {
+          await recordUpsellSales(context.env.BUNDLES_DB, shop, upsellRowsFromOrder(payload));
+        }
+      } catch (e) {
+        console.error("[webhooks ORDERS_CREATE upsell]", e?.message, e?.stack);
       }
 
       // Personalização → Sankhya: ingestão do pedido novo (best-effort; o dreno reprocessa

@@ -1,4 +1,10 @@
-query Input($collectionIds: [ID!]! = [], $tags: [String!]! = []) {
+query Input(
+  $collectionIds: [ID!]! = []
+  $tags: [String!]! = []
+  $c0: [ID!]! = []
+  $c1: [ID!]! = []
+  $c2: [ID!]! = []
+) {
   discount {
     discountClasses
     metafield(namespace: "brk-bundles", key: "config") {
@@ -36,6 +42,9 @@ query Input($collectionIds: [ID!]! = [], $tags: [String!]! = []) {
               tag
               hasTag
             }
+            c0: inAnyCollection(ids: $c0)
+            c1: inAnyCollection(ids: $c1)
+            c2: inAnyCollection(ids: $c2)
             fn: metafield(namespace: "brk_bundles", key: "fn") {
               jsonValue
             }
