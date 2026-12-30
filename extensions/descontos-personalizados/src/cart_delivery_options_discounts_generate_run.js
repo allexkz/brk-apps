@@ -54,6 +54,17 @@ export function cartDeliveryOptionsDiscountsGenerateRun(input) {
     return EMPTY;
   }
 
+  // Pedido de troca (cupom com "TROCA", mesma regra da function de troca): o frete
+  // grátis é o da troca ("FRETE GRÁTIS TROCA - BRK"). Os dois descontos de frete não
+  // combinam entre si e a Shopify aplica só um; sem esta saída ela podia escolher o
+  // da campanha.
+  const hasTrocaCode = (input.enteredDiscountCodes || []).some(({ code }) =>
+    code.toUpperCase().includes('TROCA'),
+  );
+  if (hasTrocaCode) {
+    return EMPTY;
+  }
+
   // Condição 1: há algum item de alguma coleção configurada no carrinho?
   const hasEligibleCollection = cart.lines.some(
     (line) =>
@@ -76,8 +87,12 @@ export function cartDeliveryOptionsDiscountsGenerateRun(input) {
     return EMPTY;
   }
 
-  // Para cada grupo de entrega, zera a opção de menor custo.
-  const operations = [];
+  // Para cada grupo de entrega, zera a opção de menor custo. Tudo vai numa
+  // única operação deliveryDiscountsAdd (um target por grupo): a Shopify
+  // recusa a saída com mais de uma operação do mesmo tipo
+  // ("There can be at most one of each operation"), o que acontecia em
+  // carrinho com mais de um grupo de entrega.
+  const targets = [];
   for (const group of cart.deliveryGroups) {
     const options = group.deliveryOptions || [];
     if (options.length === 0) continue;
@@ -86,19 +101,29 @@ export function cartDeliveryOptionsDiscountsGenerateRun(input) {
       parseFloat(o.cost.amount) < parseFloat(min.cost.amount) ? o : min,
     );
 
-    operations.push({
-      deliveryDiscountsAdd: {
-        candidates: [
-          {
-            message: 'Frete grátis',
-            targets: [{ deliveryOption: { handle: cheapest.handle } }],
-            value: { percentage: { value: 100 } },
-          },
-        ],
-        selectionStrategy: DeliveryDiscountSelectionStrategy.All,
-      },
-    });
+    targets.push({ deliveryOption: { handle: cheapest.handle } });
   }
 
-  return operations.length ? { operations } : EMPTY;
+  if (targets.length === 0) {
+    return EMPTY;
+  }
+
+  return {
+    operations: [
+      {
+        deliveryDiscountsAdd: {
+          candidates: [
+            {
+              // Mensagem única: vira o título do desconto no pedido e é por ela que o
+              // webhook orders/create identifica o frete do app (web/app/order-tags.server.js).
+              message: 'FRETE GRÁTIS - BRK',
+              targets,
+              value: { percentage: { value: 100 } },
+            },
+          ],
+          selectionStrategy: DeliveryDiscountSelectionStrategy.All,
+        },
+      },
+    ],
+  };
 }

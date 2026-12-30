@@ -9,7 +9,7 @@
             "id": "gid://shopify/CartLine/0",
             "quantity": 4,
             "cost": { "subtotalAmount": { "amount": "200.00" } },
-            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true } }
+            "merchandise": { "__typename": "ProductVariant", "product": { "inAnyCollection": true, "g0": false, "g1": false, "g2": false, "g3": false, "g4": false, "g5": false } }
           }
         ]
       },

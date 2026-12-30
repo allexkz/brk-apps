@@ -1,4 +1,7 @@
 query DeliveryInput($collectionIds: [ID!]) {
+  enteredDiscountCodes {
+    code
+  }
   cart {
     deliveryGroups {
       deliveryOptions {

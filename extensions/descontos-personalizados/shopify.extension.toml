@@ -10,16 +10,30 @@ description = "Desconto de produto configurável por coleção (aplica % em pare
   [[extensions.targeting]]
   target = "cart.lines.discounts.generate.run"
   input_query = "src/cart_lines_discounts_generate_run.graphql"
-  export = "cart-lines-discounts-generate-run"
+  # JavaScript:
+  # export = "cart-lines-discounts-generate-run"
+  # Rust:
+  export = "cart_lines_discounts_generate_run"
 
   [[extensions.targeting]]
   target = "cart.delivery-options.discounts.generate.run"
   input_query = "src/cart_delivery_options_discounts_generate_run.graphql"
-  export = "cart-delivery-options-discounts-generate-run"
+  # JavaScript:
+  # export = "cart-delivery-options-discounts-generate-run"
+  # Rust:
+  export = "cart_delivery_options_discounts_generate_run"
 
+  # Rust (ver src/*.rs). O JS continua em src/*.js como fallback: para voltar,
+  # comente as linhas Rust (inclusive `watch`) e descomente as JavaScript, aqui e
+  # nos dois `export` acima.
   [extensions.build]
-  command = ""
-  path = "dist/function.wasm"
+  # JavaScript:
+  # command = ""
+  # path = "dist/function.wasm"
+  # Rust:
+  command = "cargo build --target=wasm32-unknown-unknown --release"
+  path = "target/wasm32-unknown-unknown/release/descontos-personalizados.wasm"
+  watch = ["src/**/*.rs"]
 
   # Popula as variáveis do input query a partir do metafield de configuração
   # do desconto. A chave `collectionIds` do JSON vira a variável $collectionIds.

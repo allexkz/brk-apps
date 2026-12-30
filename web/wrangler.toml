@@ -22,6 +22,8 @@ id = "563b55214a8b44abbb9d16c9e12054da"
 # e colar o database_id retornado abaixo. Migração:
 #   wrangler d1 execute BUNDLES_DB --file=./migrations/0001_bundle_sales.sql            (remoto)
 #   wrangler d1 execute BUNDLES_DB --local --file=./migrations/0001_bundle_sales.sql     (dev local)
+# BRK Upsell usa o mesmo banco (tabela upsell_sales):
+#   wrangler d1 execute BUNDLES_DB --remote --file=./migrations/0002_upsell_sales.sql
 [[d1_databases]]
 binding = "BUNDLES_DB"
 database_name = "brk-bundles-agro"
